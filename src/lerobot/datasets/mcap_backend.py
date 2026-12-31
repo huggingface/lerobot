@@ -90,6 +90,7 @@ from .mcap_utils import (  # noqa: F401
     log_time_column,
     mux_and_decode_by_position,
     mux_and_decode_by_position_torchcodec,
+    protobuf_bytes_field,
     topic_for_key,
     torchcodec_decodes_raw_frames,
     unpack_tensor,
@@ -271,6 +272,35 @@ def _dataloader_num_workers() -> int:
     return info.num_workers if info is not None else 1
 
 
+# FFmpeg's own cap when it picks a decoder's thread count (MAX_AUTO_THREADS).
+_MAX_DECODER_THREADS = 16
+
+
+def _available_cpus() -> int:
+    """CPUs this process may run on: its affinity mask, or the container's cgroup v2 CPU
+    quota when lower (``os.cpu_count`` reports the host's CPUs inside a container)."""
+    if hasattr(os, "process_cpu_count"):  # Python 3.13+
+        cpus = os.process_cpu_count() or 1
+    elif hasattr(os, "sched_getaffinity"):
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count() or 1
+    with contextlib.suppress(OSError, ValueError):
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()[:2]
+        if quota != "max":
+            cpus = min(cpus, max(1, -(-int(quota) // int(period))))
+    return cpus
+
+
+def _decoder_thread_count(concurrent_decodes: int = 1) -> int:
+    """Threads for each video decoder: the available CPUs shared among every decoder
+    running at once, i.e. the DataLoader workers times the decode windows each one
+    decodes in parallel. Left to FFmpeg, every decoder starts one thread per CPU (up to
+    16), so many workers oversubscribe the CPUs and lose throughput to contention."""
+    decoders = _dataloader_num_workers() * max(1, concurrent_decodes)
+    return max(1, min(_MAX_DECODER_THREADS, _available_cpus() // decoders))
+
+
 def _default_gop_frame_cache_bytes(
     log_time_ns: Mapping[str, Sequence[np.ndarray]],
     frame_bytes: dict[str, int],
@@ -324,26 +354,44 @@ def _color_converter() -> ColorConverter:
     return converter
 
 
-def _frame_to_uint8_chw(frame: _CachedFrame) -> np.ndarray:
-    """Cached frame -> channel-first uint8 RGB array. A decoder frame (``av.VideoFrame``
-    or TorchCodec ``RawFrame``) is converted here, at serve time; an array (TorchCodec
-    before 0.17) already is in this form."""
+def _video_frame_to_uint8_chw(frame: av.VideoFrame) -> np.ndarray:
+    """``av.VideoFrame`` -> contiguous channel-first uint8 RGB array.
+
+    Converted to ``rgb24`` first, so the values are exactly those of
+    ``frame.to_ndarray(format="rgb24")`` (and of TorchCodec's ``ColorConverter``): a
+    direct ``yuv420p`` -> ``gbrp`` conversion takes another swscale path that differs by
+    up to 3 levels. The ``rgb24`` frame is then reshuffled into planar ``gbrp`` by
+    swscale, a lossless byte shuffle that is much cheaper than transposing the
+    interleaved array, and the three planes are copied once, in R, G, B order.
+    """
+    planar = frame.reformat(format="rgb24").reformat(format="gbrp")
+    height, width = frame.height, frame.width
+    out = np.empty((3, height, width), dtype=np.uint8)
+    for channel, plane in zip((1, 2, 0), planar.planes, strict=True):  # gbrp stores G, B, R
+        rows = np.frombuffer(plane, np.uint8, count=height * plane.line_size).reshape(height, plane.line_size)
+        out[channel] = rows[:, :width]
+    return out
+
+
+def _frame_to_chw(frame: _CachedFrame, dtype: DTypeLike) -> np.ndarray:
+    """Cached frame -> contiguous channel-first RGB array in the reader's output dtype,
+    converted at serve time so the cache keeps the decoder's compact form.
+
+    float32 is scaled to [0, 1] by dividing by 255, bit-identical to
+    ``load_image_as_numpy``; the uint8 -> float32 cast is done by torch, several times
+    faster than numpy's for this. An array (TorchCodec before 0.17) is already
+    channel-first uint8 RGB; a TorchCodec ``RawFrame`` is converted by its
+    ``ColorConverter``, whose output is a channel-first view of interleaved memory.
+    """
     if isinstance(frame, np.ndarray):
-        return frame
-    if isinstance(frame, av.VideoFrame):
-        return np.transpose(frame.to_ndarray(format="rgb24"), (2, 0, 1))
-    return _color_converter().convert(frame).data.numpy()
-
-
-def _convert_frame_dtype(array_uint8_chw: np.ndarray, dtype: DTypeLike) -> np.ndarray:
-    """Apply the reader's output dtype/scaling to an already-decoded uint8 frame,
-    matching ``load_image_as_numpy``'s RGB layout/scaling exactly -- bit-identical to
-    converting straight from the decoded frame, just deferred so the cache can hold the
-    compact uint8 form regardless of what dtype callers ultimately want."""
-    array: np.ndarray = array_uint8_chw.astype(dtype)
-    if np.issubdtype(dtype, np.floating):
-        array /= 255.0
-    return array
+        uint8 = torch.from_numpy(np.ascontiguousarray(frame))
+    elif isinstance(frame, av.VideoFrame):
+        uint8 = torch.from_numpy(_video_frame_to_uint8_chw(frame))
+    else:
+        uint8 = _color_converter().convert(frame).data.contiguous()
+    if np.dtype(dtype) == np.uint8:
+        return uint8.numpy()
+    return uint8.to(torch.float32).div_(255).numpy()
 
 
 def _resolve_field_path(msg: Any, path: str) -> float:
@@ -393,8 +441,8 @@ class McapDatasetReader(BaseDatasetReader):
             keyframe, often over a hundred frames, so per-frame cost dominates, and
             TorchCodec also makes several Python/torch-op calls per packet and frame
             (about 30 us per frame more than pyav on server CPUs, with the same FFmpeg).
-            On server CPUs, TorchCodec 0.17+ takes about 45% longer per uncached random
-            read and gives 14-18% fewer items/s in a DataLoader; older TorchCodec only
+            On server CPUs, TorchCodec 0.17+ takes about 50% longer per uncached random
+            read and gives 3-16% fewer items/s in a DataLoader; older TorchCodec only
             outputs RGB and is slower still.
         decode_pool_size: Max threads used to fetch/decode messages per batch.
         gop_frame_cache_bytes: Byte budget for the per-worker decoded-GOP-frame LRU
@@ -590,6 +638,11 @@ class McapDatasetReader(BaseDatasetReader):
             key: codec
             for key in self._video_keys
             if (codec := self.meta.features[key].get("video_codec")) is not None
+        }
+        # Protobuf-wrapped video messages (foxglove.CompressedVideo): the number of the
+        # field holding the encoded video, see mcap_convert._video_payload_field.
+        self._gop_payload_field: dict[str, int | None] = {
+            key: self.meta.features[key].get("payload_field") for key in self._gop_codec
         }
 
         # A tabular key whose feature dict carries "codec" stores a foreign message
@@ -807,12 +860,17 @@ class McapDatasetReader(BaseDatasetReader):
 
         gop_decoded_by_ep: dict[int, dict[str, dict[int, np.ndarray]]] = {}
         if self._gop_codec:
+            # Episodes are decoded in parallel (one window at a time each), so the CPUs
+            # are shared among that many decoders per worker.
+            thread_count = _decoder_thread_count(min(self._decode_pool_size, len(grid_needs)))
 
             def _fetch_gop(ep_idx: int) -> tuple[int, dict[str, dict[int, np.ndarray]]]:
                 keys_needed = {
                     key: ns_map for key, ns_map in matched_ns[ep_idx].items() if key in self._gop_codec
                 }
-                return ep_idx, self._decode_gop_episode(ep_idx, keys_needed) if keys_needed else {}
+                if not keys_needed:
+                    return ep_idx, {}
+                return ep_idx, self._decode_gop_episode(ep_idx, keys_needed, thread_count)
 
             gop_futures = [decode_pool.submit(_fetch_gop, ep_idx) for ep_idx in grid_needs]
             gop_decoded_by_ep = dict(future.result() for future in gop_futures)
@@ -831,7 +889,8 @@ class McapDatasetReader(BaseDatasetReader):
                     for grid_idx in grid_idxs:
                         decoded[(grid_idx, key)] = self._decode_message(key, raw[grid_to_ns[grid_idx]])
 
-        items = [self._build_item(plan, decoded) for plan in plans]
+        claimed: set[tuple[int, str]] = set()
+        items = [self._build_item(plan, decoded, claimed) for plan in plans]
         if self._image_transforms is not None:
             for item in items:
                 for cam_key in self._video_keys:
@@ -935,7 +994,7 @@ class McapDatasetReader(BaseDatasetReader):
         return unpack_tensor(data, self._np_dtypes[key], self._feature_shapes[key])
 
     def _decode_gop_episode(
-        self, ep_idx: int, keys_needed: dict[str, dict[int, int]]
+        self, ep_idx: int, keys_needed: dict[str, dict[int, int]], thread_count: int | None = None
     ) -> dict[str, dict[int, np.ndarray]]:
         """GOP-stream counterpart of ``_fetch_episode_messages``: for each GOP-encoded
         video key, expands every requested grid position's matched message into the
@@ -977,9 +1036,7 @@ class McapDatasetReader(BaseDatasetReader):
             for ns in target_ns:
                 cache_key = (ep_idx, key, ns)
                 if cache_key in self._gop_frame_cache:
-                    decoded[key][ns] = _convert_frame_dtype(
-                        _frame_to_uint8_chw(self._gop_frame_cache.get(cache_key)), out_dtype
-                    )
+                    decoded[key][ns] = _frame_to_chw(self._gop_frame_cache.get(cache_key), out_dtype)
                 else:
                     remaining_ns.append(ns)
             if not remaining_ns:
@@ -1005,7 +1062,6 @@ class McapDatasetReader(BaseDatasetReader):
             by_topic = self._mcap.fetch_range(path, topics_in_group, group_lo, group_hi)
             for key, lo_ns, hi_ns in members:
                 topic = self._topics[key]
-                codec_name = self._gop_codec[key]
                 messages = [(t, d) for t, d in by_topic.get(topic, []) if lo_ns <= t <= hi_ns]
                 # Cache every frame the window decode produced (pyav), not just the ones
                 # this call needed: it was decoded either way, and a later sample
@@ -1020,12 +1076,12 @@ class McapDatasetReader(BaseDatasetReader):
                 # takes a torch op per frame, which added ~6 ms per item at ~300 frames.
                 targets = set(keys_needed[key].values())
                 frame_nbytes = None
-                for ns, frame in self._decode_messages(messages, codec_name, targets):
+                for ns, frame in self._decode_messages(messages, key, targets, thread_count):
                     if frame_nbytes is None:
                         frame_nbytes = _cached_frame_nbytes(frame)
                     self._gop_frame_cache.put((ep_idx, key, ns), frame, frame_nbytes)
                     if ns in targets:
-                        decoded[key][ns] = _convert_frame_dtype(_frame_to_uint8_chw(frame), out_dtype)
+                        decoded[key][ns] = _frame_to_chw(frame, out_dtype)
         return decoded
 
     @staticmethod
@@ -1050,14 +1106,21 @@ class McapDatasetReader(BaseDatasetReader):
         return groups
 
     def _decode_messages(
-        self, messages: list[tuple[int, bytes]], codec_name: str, targets: set[int] | None = None
+        self,
+        messages: list[tuple[int, bytes]],
+        key: str,
+        targets: set[int] | None = None,
+        thread_count: int | None = None,
     ) -> Generator[tuple[int, _CachedFrame]]:
         """Decode a time-ordered run of one camera's raw messages together, then map each
         decoded frame's position back to the message, and so the exact ``log_time_ns``,
         it came from.
 
+        Protobuf-wrapped messages are unwrapped first (see ``payload_field`` in the
+        feature info), so only the encoded video reaches the decoder.
+
         Yields ``(log_time_ns, frame)`` with cacheable frames (see ``_GopFrameLRU``),
-        converted to RGB by ``_frame_to_uint8_chw`` only when served.
+        converted to RGB by ``_frame_to_chw`` only when served.
 
         Dispatches on ``self._video_backend``: ``iter_decode_packets_by_position`` (pyav:
         each message is fed to the decoder as one packet, no container; streams every
@@ -1069,20 +1132,26 @@ class McapDatasetReader(BaseDatasetReader):
         that one only outputs RGB, and converting a whole window would cost more than the
         decode itself, so with ``targets`` (log times) it returns only those frames.
         """
+        codec_name = self._gop_codec[key]
+        payload_field = self._gop_payload_field[key]
+        if thread_count is None:
+            thread_count = _decoder_thread_count()
         message_log_times = [t for t, _d in messages]
-        raw_messages = [d for _t, d in messages]
+        raw_messages = [
+            d if payload_field is None else protobuf_bytes_field(d, payload_field) for _t, d in messages
+        ]
         frames: Iterable[tuple[int, _CachedFrame]]
         if self._video_backend == "torchcodec" and torchcodec_decodes_raw_frames():
-            frames = iter_decode_by_position_torchcodec(raw_messages, codec_name)
+            frames = iter_decode_by_position_torchcodec(raw_messages, codec_name, thread_count)
         elif self._video_backend == "torchcodec":
             positions = (
                 None if targets is None else [i for i, t in enumerate(message_log_times) if t in targets]
             )
             frames = mux_and_decode_by_position_torchcodec(
-                raw_messages, codec_name, positions=positions
+                raw_messages, codec_name, thread_count, positions=positions
             ).items()
         else:
-            frames = iter_decode_packets_by_position(raw_messages, codec_name)
+            frames = iter_decode_packets_by_position(raw_messages, codec_name, thread_count)
         for position, frame in frames:
             yield message_log_times[position], frame
 
@@ -1098,7 +1167,9 @@ class McapDatasetReader(BaseDatasetReader):
                 merged.append((lo, hi))
         return merged
 
-    def _build_item(self, plan: dict, decoded: dict[tuple[int, str], np.ndarray]) -> dict:
+    def _build_item(
+        self, plan: dict, decoded: dict[tuple[int, str], np.ndarray], claimed: set[tuple[int, str]]
+    ) -> dict:
         abs_idx, ep_idx, start = plan["abs_idx"], plan["ep_idx"], plan["start"]
         fps = self.meta.fps
         idx_within_episode = abs_idx - start
@@ -1125,11 +1196,16 @@ class McapDatasetReader(BaseDatasetReader):
 
         for key in self._video_keys:
             window = plan["windows"].get(key, [abs_idx])
-            frames = torch.stack([torch.from_numpy(decoded[(g, key)]) for g in window])
-            # Always squeeze dim 0, matching the default/lance readers: it only
-            # collapses when the window has exactly one entry (no delta requested,
-            # or a user-specified single-timestamp window) -- otherwise a no-op.
-            item[key] = frames.squeeze(0)
+            if len(window) == 1 and (window[0], key) not in claimed:
+                # A single frame needs no stacking: hand over the decoded array itself.
+                # Only once: a frame shared by several items of the batch is copied for
+                # the others, so they never alias (image transforms may work in place).
+                claimed.add((window[0], key))
+                item[key] = torch.from_numpy(np.ascontiguousarray(decoded[(window[0], key)]))
+            else:
+                # Always squeeze dim 0, matching the default/lance readers: it only
+                # collapses when the window has exactly one entry -- otherwise a no-op.
+                item[key] = torch.stack([torch.from_numpy(decoded[(g, key)]) for g in window]).squeeze(0)
 
         item.update(plan["padding"])
         item["task"] = self._task_names[int(item["task_index"].item())]

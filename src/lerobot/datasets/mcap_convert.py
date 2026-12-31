@@ -88,6 +88,7 @@ from .mcap_utils import (
     keyframe_index_column,
     log_time_column,
     pack_tensor,
+    protobuf_bytes_field_number,
     topic_for_key,
     write_topic_map,
 )
@@ -342,6 +343,23 @@ def _peek_first_schema(mcap_path: Path, topic: str):
     return None
 
 
+def _video_payload_field(mcap_paths: list[Path], channel: ChannelSpec) -> int | None:
+    """Where a GOP video channel's encoded video sits in each message: ``None`` for a
+    schema-less channel (each message is the raw Annex-B access unit), the ``data``
+    field's number for a protobuf schema (``foxglove.CompressedVideo`` and alike).
+    Other encodings are rejected rather than fed to the decoder wrapped."""
+    schema = next((s for p in mcap_paths if (s := _peek_first_schema(p, channel.topic)) is not None), None)
+    if schema is None:
+        return None
+    if schema.encoding != "protobuf":
+        raise ValueError(
+            f"Video channel '{channel.key}' (topic '{channel.topic}') uses schema {schema.name!r} with "
+            f"encoding {schema.encoding!r}: GOP video ingest supports raw Annex-B messages (no schema) "
+            "or protobuf messages with a bytes field named 'data' (e.g. foxglove.CompressedVideo)."
+        )
+    return protobuf_bytes_field_number(schema.name, schema.data)
+
+
 def ingest_mcap_episodes(
     mcap_paths: list[Path],
     channels: list[ChannelSpec],
@@ -479,6 +497,11 @@ def _ingest_mcap_episodes(
 
     episode_records = []
     abs_idx = 0
+    payload_fields = {
+        c.key: _video_payload_field(mcap_paths, c)
+        for c in channels
+        if c.kind == "video" and c.codec is not None
+    }
     for ep_idx, (src_path, task) in enumerate(zip(mcap_paths, tasks, strict=True)):
         time_index: dict[str, np.ndarray] = {
             c.topic: fast_time_index[c.topic][ep_idx] for c in tabular_channels
@@ -493,7 +516,9 @@ def _ingest_mcap_episodes(
         for c in channels:
             if c.kind == "video" and c.codec is not None:
                 time_index[c.topic], gop_kf_positions[c.key], ep_has_bframes, ep_shape = (
-                    build_gop_time_and_keyframe_index(src_path, c.topic, c.codec, access)
+                    build_gop_time_and_keyframe_index(
+                        src_path, c.topic, c.codec, access, payload_fields[c.key]
+                    )
                 )
                 if ep_has_bframes:
                     raise ValueError(
@@ -509,6 +534,8 @@ def _ingest_mcap_episodes(
                         "names": ["channels", "height", "width"],
                         "video_codec": c.codec,
                     }
+                    if payload_fields[c.key] is not None:
+                        features[c.key]["payload_field"] = payload_fields[c.key]
                 _check_episode_frame_shape(features[c.key]["shape"], tuple(ep_shape), c, ep_idx, src_path)
             elif c.kind == "video":
                 first = access.first_message(src_path, c.topic)
@@ -845,7 +872,7 @@ def _encode_episode_camera(
             messages = reader._mcap.fetch_range(
                 path, [topic], int(log_times[first_kf]), int(log_times[last])
             )[topic]
-            frames = reader._decode_messages(messages, reader._gop_codec[key])
+            frames = reader._decode_messages(messages, key)
             try:
                 for ns, frame in frames:
                     assert isinstance(frame, av.VideoFrame)  # pyav reader: frames as decoded

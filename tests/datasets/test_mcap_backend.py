@@ -64,6 +64,8 @@ from lerobot.datasets.mcap_utils import (
     log_time_column,
     mux_and_decode_by_position,
     mux_and_decode_by_position_torchcodec,
+    protobuf_bytes_field,
+    protobuf_bytes_field_number,
     torchcodec_decodes_raw_frames,
 )
 from lerobot.datasets.video_utils import FrameTimestampError
@@ -1481,6 +1483,143 @@ def test_ingest_gop_video_with_mid_stream_parameter_set_only_message(tmp_path):
     for local_idx in [GOP_SIZE + 3, 0, n - 1, GOP_SIZE, GOP_SIZE - 1, *range(n)]:
         actual = ds[local_idx][GOP_VIDEO_KEY].numpy()
         np.testing.assert_array_equal(actual, np.transpose(frames[local_idx], (2, 0, 1)))
+
+
+def test_frame_to_chw_matches_rgb24_exactly():
+    """Served frames keep ``to_ndarray(format="rgb24")``'s exact values (a direct
+    yuv420p -> gbrp conversion would differ), as contiguous channel-first arrays."""
+    from lerobot.datasets.mcap_backend import _frame_to_chw
+
+    packets, _frames = _encode_gop_h264(4, GOP_FPS, GOP_SIZE, seed=0)
+    for _position, frame in iter_decode_packets_by_position(packets, "h264"):
+        expected = np.transpose(frame.to_ndarray(format="rgb24"), (2, 0, 1))
+        uint8 = _frame_to_chw(frame, np.uint8)
+        float32 = _frame_to_chw(frame, np.float32)
+        assert uint8.dtype == np.uint8 and uint8.flags.c_contiguous
+        assert float32.dtype == np.float32 and float32.flags.c_contiguous
+        np.testing.assert_array_equal(uint8, expected)
+        np.testing.assert_array_equal(float32, expected.astype(np.float32) / np.float32(255))
+
+
+def test_batch_items_sharing_a_frame_do_not_alias(gop_ingest_root):
+    """A single-frame item takes the decoded array without a copy, but two items of one
+    batch landing on the same frame must still get separate tensors."""
+    root, _ground_truth = gop_ingest_root
+    ds = LeRobotDataset("gop/mcap", root=root, return_uint8=True)
+    first, second = ds.__getitems__([5, 5])
+    a, b = first[GOP_VIDEO_KEY], second[GOP_VIDEO_KEY]
+    assert torch.equal(a, b) and a.is_contiguous() and b.is_contiguous()
+    assert a.data_ptr() != b.data_ptr()
+
+
+# ── Protobuf-wrapped video (foxglove.CompressedVideo) ────────────────────────────────
+
+
+def _build_compressed_video_message_class():
+    """``foxglove.CompressedVideo`` (timestamp, frame_id, data, format) built from a
+    FileDescriptorProto, plus the FileDescriptorSet bytes mcap stores as its schema."""
+    pytest.importorskip("mcap_protobuf")
+    from google.protobuf import descriptor_pb2
+    from google.protobuf.descriptor_pool import DescriptorPool
+    from google.protobuf.message_factory import GetMessageClass
+
+    fdp = descriptor_pb2.FileDescriptorProto(
+        name="foxglove/CompressedVideo.proto", package="foxglove", syntax="proto3"
+    )
+    msg = fdp.message_type.add(name="CompressedVideo")
+    field_type = descriptor_pb2.FieldDescriptorProto
+    for number, name, ftype in [
+        (1, "seq", field_type.TYPE_UINT64),
+        (2, "frame_id", field_type.TYPE_STRING),
+        (3, "data", field_type.TYPE_BYTES),
+        (4, "format", field_type.TYPE_STRING),
+    ]:
+        msg.field.add(name=name, number=number, type=ftype, label=field_type.LABEL_OPTIONAL)
+    pool = DescriptorPool()
+    pool.Add(fdp)
+    fds = descriptor_pb2.FileDescriptorSet()
+    fds.file.append(fdp)
+    return GetMessageClass(pool.FindMessageTypeByName("foxglove.CompressedVideo")), fds.SerializeToString()
+
+
+def _write_wrapped_gop_mcap(
+    path: Path, packets: list[bytes], frame_id: str, encoding: str = "protobuf"
+) -> None:
+    message_class, schema_data = _build_compressed_video_message_class()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        writer = Writer(f)
+        writer.start()
+        schema_id = writer.register_schema(
+            name="foxglove.CompressedVideo", encoding=encoding, data=schema_data
+        )
+        channel_id = writer.register_channel(topic=GOP_TOPIC, message_encoding=encoding, schema_id=schema_id)
+        for i, data in enumerate(packets):
+            t_ns = round(i / GOP_FPS * 1e9) + 1_000_000_000
+            wrapped = message_class(seq=i, frame_id=frame_id, data=data, format="h264").SerializeToString()
+            writer.add_message(channel_id=channel_id, log_time=t_ns, data=wrapped, publish_time=t_ns)
+        writer.finish()
+
+
+def test_decoder_thread_count_shares_cpus_among_concurrent_decoders(monkeypatch):
+    import lerobot.datasets.mcap_backend as mb
+
+    monkeypatch.setattr(mb, "_available_cpus", lambda: 32)
+    cases = [(1, 1, 16), (8, 1, 4), (8, 2, 2), (32, 1, 1), (64, 1, 1), (3, 1, 10)]
+    for workers, concurrent, expected in cases:  # (DataLoader workers, windows per worker, threads)
+        monkeypatch.setattr(mb, "_dataloader_num_workers", lambda workers=workers: workers)
+        assert mb._decoder_thread_count(concurrent) == expected
+
+
+def test_protobuf_bytes_field():
+    message_class, schema_data = _build_compressed_video_message_class()
+    assert protobuf_bytes_field_number("foxglove.CompressedVideo", schema_data) == 3
+    payload = b"\x00\x00\x00\x01\x65" + bytes(range(200))
+    wrapped = message_class(seq=300, frame_id="cam", data=payload, format="h264").SerializeToString()
+    assert protobuf_bytes_field(wrapped, 3) == payload
+    with pytest.raises(ValueError, match="no protobuf field 5"):
+        protobuf_bytes_field(wrapped, 5)
+    with pytest.raises(ValueError, match="no bytes field"):
+        protobuf_bytes_field_number("foxglove.CompressedVideo", schema_data, field_name="format")
+
+
+def test_ingest_and_read_protobuf_wrapped_gop_video(tmp_path):
+    """Only the ``data`` field reaches the decoder, at ingest and at read time: the
+    wrapper's frame_id here holds an IDR slice start code, which would otherwise count
+    as a second picture in every message."""
+    packets, frames = _encode_gop_h264(16, GOP_FPS, GOP_SIZE, seed=0)
+    raw_path = tmp_path / "raw_wrapped" / "ep_0.mcap"
+    _write_wrapped_gop_mcap(raw_path, packets, frame_id="cam\x00\x00\x01\x65\x88")
+    dst = tmp_path / "ingested_wrapped"
+    ingest_mcap_episodes(
+        mcap_paths=[raw_path],
+        channels=[ChannelSpec(key=GOP_VIDEO_KEY, topic=GOP_TOPIC, kind="video", codec="h264")],
+        dst_root=dst,
+        fps=GOP_FPS,
+        robot_type="gop-bench",
+        tasks="encode test",
+    )
+    ds = LeRobotDataset("gop/mcap", root=dst, return_uint8=True)
+    assert ds.meta.features[GOP_VIDEO_KEY]["payload_field"] == 3
+    for local_idx in [5, 0, 15, *range(16)]:
+        np.testing.assert_array_equal(
+            ds[local_idx][GOP_VIDEO_KEY].numpy(), np.transpose(frames[local_idx], (2, 0, 1))
+        )
+
+
+def test_ingest_rejects_video_with_unsupported_message_encoding(tmp_path):
+    packets, _frames = _encode_gop_h264(8, GOP_FPS, GOP_SIZE, seed=0)
+    raw_path = tmp_path / "raw_json" / "ep_0.mcap"
+    _write_wrapped_gop_mcap(raw_path, packets, frame_id="cam", encoding="jsonschema")
+    with pytest.raises(ValueError, match="encoding 'jsonschema'"):
+        ingest_mcap_episodes(
+            mcap_paths=[raw_path],
+            channels=[ChannelSpec(key=GOP_VIDEO_KEY, topic=GOP_TOPIC, kind="video", codec="h264")],
+            dst_root=tmp_path / "ingested_json",
+            fps=GOP_FPS,
+            robot_type="gop-bench",
+            tasks="encode test",
+        )
 
 
 # ── pts/dts identity recovery robustness ──────────────────────────────────────────────

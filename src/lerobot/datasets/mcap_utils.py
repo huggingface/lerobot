@@ -598,6 +598,64 @@ def _strip_sei_nal_units(data: bytes, codec: str) -> bytes:
     return bytes(out) if out else data
 
 
+def protobuf_bytes_field_number(schema_name: str, schema_data: bytes, field_name: str = "data") -> int:
+    """Number of the top-level ``bytes`` field ``field_name`` of protobuf message
+    ``schema_name``, from its mcap schema (a serialized ``FileDescriptorSet``). For
+    ``foxglove.CompressedVideo``, ``data`` (field 3) holds the encoded video."""
+    require_package("mcap-protobuf-support", extra="mcap", import_name="mcap_protobuf")
+    from google.protobuf import descriptor_pb2
+
+    files = descriptor_pb2.FileDescriptorSet.FromString(schema_data).file
+    for file in files:
+        for message in file.message_type:
+            if ".".join(filter(None, (file.package, message.name))) != schema_name:
+                continue
+            for proto_field in message.field:
+                if (
+                    proto_field.name == field_name
+                    and proto_field.type == descriptor_pb2.FieldDescriptorProto.TYPE_BYTES
+                ):
+                    return proto_field.number
+            raise ValueError(f"Protobuf message {schema_name!r} has no bytes field named {field_name!r}.")
+    raise ValueError(f"Protobuf schema doesn't define message {schema_name!r}.")
+
+
+def protobuf_bytes_field(data: bytes, field_number: int) -> bytes:
+    """Value of the length-delimited field ``field_number`` in one serialized protobuf
+    message, read from the wire format directly: a few varints per message, much cheaper
+    than decoding the whole message. Raises if the field is absent."""
+    pos, end = 0, len(data)
+
+    def varint() -> int:
+        nonlocal pos
+        value = shift = 0
+        while True:
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                return value
+            shift += 7
+
+    while pos < end:
+        key = varint()
+        number, wire_type = key >> 3, key & 7
+        if wire_type == 0:
+            varint()
+        elif wire_type == 1:
+            pos += 8
+        elif wire_type == 5:
+            pos += 4
+        elif wire_type == 2:
+            length = varint()
+            if number == field_number:
+                return data[pos : pos + length]
+            pos += length
+        else:
+            raise ValueError(f"Unsupported protobuf wire type {wire_type} in a video message.")
+    raise ValueError(f"Video message has no protobuf field {field_number}.")
+
+
 def count_annexb_pictures(data: bytes, codec: str) -> tuple[int, bool]:
     """``(pictures, continues_previous)`` for one raw Annex-B message: how many pictures
     start in it, and whether it holds slice data before its first picture start (the
@@ -928,7 +986,11 @@ def _iter_frames_by_position(
 
 
 def build_gop_time_and_keyframe_index(
-    mcap_path: str | Path, topic: str, codec: str, access: McapRandomAccess | None = None
+    mcap_path: str | Path,
+    topic: str,
+    codec: str,
+    access: McapRandomAccess | None = None,
+    payload_field: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, bool, tuple[int, int, int]]:
     """``(log_time_ns, kf_positions, has_bframes, frame_shape)`` for one continuous
     GOP-encoded video channel. ``kf_positions`` indexes into the returned
@@ -958,7 +1020,9 @@ def build_gop_time_and_keyframe_index(
        decoding past the first B-frame would add nothing.
 
     Messages are read through ``access`` (see :class:`McapRandomAccess`), a throwaway
-    one when not given. Called once by the converter; never by the reader.
+    one when not given. With ``payload_field``, each message is a protobuf message whose
+    field of that number holds the video (see :func:`protobuf_bytes_field`). Called once
+    by the converter; never by the reader.
     """
     require_package("mcap", extra="mcap")
     require_package("av", extra="av-dep")
@@ -971,7 +1035,9 @@ def build_gop_time_and_keyframe_index(
         if own_access:
             access.close()
     message_log_times = [t for t, _d in messages]
-    raw_messages = [d for _t, d in messages]
+    raw_messages = [
+        d if payload_field is None else protobuf_bytes_field(d, payload_field) for _t, d in messages
+    ]
 
     violation = check_one_picture_per_message(raw_messages, codec)
     if violation is not None:
