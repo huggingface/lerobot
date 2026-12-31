@@ -120,7 +120,7 @@ def test_make_policy_flattens_grouped_action_names(monkeypatch: pytest.MonkeyPat
     )
 
     policy_factory.make_policy(
-        config, ds_meta=SimpleNamespace(features={OBS_STATE: feature, ACTION: feature}, stats={})
+        config, ds_schema=SimpleNamespace(features={OBS_STATE: feature, ACTION: feature}, stats={})
     )
 
     assert config.action_feature_names == ["shoulder", "gripper", "wrist"]
