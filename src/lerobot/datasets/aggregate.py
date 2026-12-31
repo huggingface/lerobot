@@ -364,17 +364,24 @@ def update_meta_data(
             for (ep, chunk, file), tasks in zip(orig_data_locs, raw_tasks_col, strict=True)
             if not isinstance(tasks, (list, tuple, np.ndarray)) or len(tasks) == 0
         }
-        fallback_tasks: dict[int, list[str]] = {}
-        if missing_ep_files:
-            if src_meta is None:
-                raise ValueError(
-                    "Episodes metadata is missing 'tasks' values; pass src_meta to resolve task_index stats from data files."
-                )
-            fallback_tasks = resolve_episode_task_names(
-                src_meta.root, missing_ep_files, src_meta.tasks, unique=False
+        if missing_ep_files and src_meta is None:
+            raise ValueError(
+                "Episodes metadata is missing 'tasks' values; pass src_meta to resolve task_index stats from data files."
             )
+        ep_files_to_resolve = dict(missing_ep_files)
+        if has_task_index_stats and src_meta is not None:
+            # Multi-task episodes store deduplicated names in `tasks`, which drops per-frame
+            # frequencies needed for exact `stats/task_index/*` (mean, std, quantiles).
+            for (ep, chunk, file), tasks in zip(orig_data_locs, raw_tasks_col, strict=True):
+                if ep not in ep_files_to_resolve and len(set(tasks)) > 1:
+                    ep_files_to_resolve[ep] = (chunk, file)
+        resolved_tasks = (
+            resolve_episode_task_names(src_meta.root, ep_files_to_resolve, src_meta.tasks, unique=False)
+            if ep_files_to_resolve
+            else {}
+        )
         row_tasks = [
-            tasks if isinstance(tasks, (list, tuple, np.ndarray)) and len(tasks) > 0 else fallback_tasks[ep]
+            resolved_tasks.get(ep, tasks)
             for (ep, _, _), tasks in zip(orig_data_locs, raw_tasks_col, strict=True)
         ]
         if missing_ep_files:

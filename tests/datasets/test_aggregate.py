@@ -1230,3 +1230,44 @@ def test_aggregate_datasets_empty_episode_tasks_list(tmp_path):
         aggr = LeRobotDataset(f"{DUMMY_REPO_ID}_aggr_empty_tasks", root=aggr_root)
 
     assert [aggr.meta.episodes[ep]["tasks"] for ep in range(2)] == [["a"], ["b"]]
+
+
+@pytest.mark.parametrize("strip_tasks", [False, True])
+def test_aggregate_datasets_unequal_task_frequencies_match_with_or_without_tasks(tmp_path, strip_tasks):
+    """Multi-task episodes preserve per-frame task_index frequencies whether `tasks` is present or omitted."""
+    s0 = _make_task_dataset(tmp_path, "s0", [["a", "a"]])
+    s1 = _make_task_dataset(tmp_path, "s1", [["a", "a", "a", "b"]])
+    if strip_tasks:
+        _strip_episode_tasks_column(s1.root)
+
+    aggr_root = tmp_path / f"aggr_freq_{strip_tasks}"
+    aggregate_datasets(
+        repo_ids=[s0.repo_id, s1.repo_id],
+        roots=[s0.root, s1.root],
+        aggr_repo_id=f"{DUMMY_REPO_ID}_aggr_freq",
+        aggr_root=aggr_root,
+    )
+
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version", return_value="v3.0"),
+        patch("lerobot.datasets.dataset_metadata.snapshot_download", return_value=str(aggr_root)),
+    ):
+        aggr = LeRobotDataset(f"{DUMMY_REPO_ID}_aggr_freq", root=aggr_root)
+
+    merged = pd.concat(
+        [pd.read_parquet(s) for s in sorted((aggr_root / EPISODES_DIR).rglob("*.parquet"))]
+    ).set_index("episode_index")
+    id_a = float(aggr.meta.tasks.loc["a", "task_index"])
+    id_b = float(aggr.meta.tasks.loc["b", "task_index"])
+    expected_ids = np.array([id_a, id_a, id_a, id_b], dtype=np.float64)
+
+    row = merged.loc[1]
+    assert np.allclose(np.asarray(row["stats/task_index/min"]).reshape(-1), [expected_ids.min()])
+    assert np.allclose(np.asarray(row["stats/task_index/max"]).reshape(-1), [expected_ids.max()])
+    assert np.allclose(np.asarray(row["stats/task_index/mean"]).reshape(-1), [expected_ids.mean()])
+    assert np.allclose(np.asarray(row["stats/task_index/std"]).reshape(-1), [expected_ids.std()])
+    for q_name, q_val in (("q01", 0.01), ("q10", 0.10), ("q50", 0.50), ("q90", 0.90), ("q99", 0.99)):
+        col = f"stats/task_index/{q_name}"
+        if col in merged.columns:
+            assert np.allclose(np.asarray(row[col]).reshape(-1), [np.quantile(expected_ids, q_val)])
+    assert set(aggr.meta.episodes[1]["tasks"]) == {"a", "b"}
