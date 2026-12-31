@@ -15,7 +15,7 @@
 # limitations under the License.
 import contextlib
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Literal, cast, overload
 
@@ -31,7 +31,7 @@ from lerobot.utils.constants import HF_LEROBOT_HUB_CACHE
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
-from .dataset_reader import BaseDatasetReader, DatasetReader
+from .dataset_reader import BaseDatasetReader, DatasetReader, _BatchedDatasetReader
 from .dataset_writer import DatasetWriter
 from .schema import LeRobotDatasetSchema
 from .storage import (
@@ -644,6 +644,26 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
     def __getitems__(self, indices: list[int]) -> list[dict]:
         return [self.transforms(item) for item in self._ensure_reader().get_items(list(indices))]
+
+    def _iter_items(self, indices: list[int], *, interleaved: bool) -> Iterator[dict]:
+        """Preserve custom reads and sampler order when interleaving augmented batches."""
+        if type(self).__getitem__ is not LeRobotDataset.__getitem__:
+            return map(self.__getitem__, indices)
+        reader = self._ensure_reader()
+        if (
+            isinstance(reader, _BatchedDatasetReader)
+            and type(reader).get_item is not _BatchedDatasetReader.get_item
+        ):
+            return map(self.__getitem__, indices)
+        if not interleaved or self.image_transforms is None:
+            return iter(self.__getitems__(indices))
+        if (
+            isinstance(reader, _BatchedDatasetReader)
+            and type(reader).get_items is _BatchedDatasetReader.get_items
+        ):
+            return map(self.transforms, reader.iter_items(indices))
+        # Plugin readers may apply random transforms eagerly in get_items.
+        return map(self.__getitem__, indices)
 
     def select_columns(self, column_names: str | list[str]):
         """Select specific columns from the underlying dataset.

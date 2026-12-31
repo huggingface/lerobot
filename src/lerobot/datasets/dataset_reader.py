@@ -16,7 +16,7 @@
 """Private reader component for LeRobotDataset. Handles random-access reading (HF dataset, delta indices, video decoding)."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -109,7 +109,22 @@ class BaseDatasetReader(ABC):
         self._image_transforms = None
 
 
-class DatasetReader(BaseDatasetReader):
+# Revisit this class before merging. #5869 moves image augmentation into the dataset pipeline.
+class _BatchedDatasetReader(BaseDatasetReader):
+    """Read a batch, then apply random image transforms as Multi requests samples in sampler order."""
+
+    @abstractmethod
+    def iter_items(self, indices: list[int]) -> Iterator[dict]:
+        """Yield one assembled sample per relative index, in order."""
+
+    def get_item(self, idx: int) -> dict:
+        return self.get_items([idx])[0]
+
+    def get_items(self, indices: list[int]) -> list[dict]:
+        return list(self.iter_items(indices))
+
+
+class DatasetReader(_BatchedDatasetReader):
     """Default reader serving the parquet/mp4 storage format.
 
     Owns: hf_dataset, _absolute_to_relative_idx, delta_indices.
@@ -462,23 +477,7 @@ class DatasetReader(BaseDatasetReader):
             futures = [pool.submit(_decode_single, k, ts) for k, ts in items]
             return dict(f.result() for f in futures)
 
-    def get_item(self, idx: int) -> dict:
-        """Return one fully assembled frame dict for a single *relative* index.
-
-        "Relative" is the row position in the (possibly episode-filtered) ``hf_dataset``,
-        not the dataset-wide absolute index (see :attr:`absolute_to_relative_idx`).
-        Delegates to :meth:`get_items` so single- and batched-access share one
-        code path (and identical output).
-
-        Args:
-            idx: Relative row position in the loaded ``hf_dataset``.
-
-        Returns:
-            The fully assembled frame dict for ``idx``.
-        """
-        return self.get_items([idx])[0]
-
-    def get_items(self, indices: list[int]) -> list[dict]:
+    def iter_items(self, indices: list[int]) -> Iterator[dict]:
         """Assemble frame dicts for a batch of *relative* indices.
 
         "Relative" indices are row positions in the (possibly episode-filtered) ``hf_dataset``,
@@ -490,13 +489,13 @@ class DatasetReader(BaseDatasetReader):
         Args:
             indices: Relative row positions in the loaded ``hf_dataset``.
 
-        Returns:
+        Yields:
             One fully assembled frame dict per entry in ``indices``, in order.
         """
         # One-shot load after finalize()
         hf_dataset = self.hf_dataset if self.hf_dataset is not None else self.load_and_activate()
         if len(indices) == 0:
-            return []
+            return
 
         n = len(indices)
 
@@ -528,5 +527,4 @@ class DatasetReader(BaseDatasetReader):
             apply_rgb_transforms(item, self._image_transforms, self._meta.camera_keys, self._meta.depth_keys)
             convert_image_depth_units(item, self._image_depth_units, self._depth_output_unit)
             item["task"] = task_name(self._meta.tasks, item["task_index"])
-
-        return items
+            yield item

@@ -16,11 +16,12 @@ import json
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, default_collate
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
@@ -34,6 +35,7 @@ from lerobot.datasets import (
     language_feature_info,
     make_train_eval_datasets,
 )
+from lerobot.datasets.dataset_reader import DatasetReader
 from lerobot.policies import ACTConfig
 from lerobot.transforms import DatasetTransformPipeline
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
@@ -130,6 +132,91 @@ def test_multi_dataset_returns_the_samples_of_its_datasets(tmp_path):
         assert batch[ACTION].shape == (4, 2, 3)
         seen.update(zip(batch["dataset_index"].tolist(), batch["index"].tolist(), strict=True))
     assert seen == Counter((int(sample["dataset_index"]), int(sample["index"])) for sample in expected)
+
+
+def test_multi_dataset_batches_each_source_once(tmp_path, monkeypatch):
+    sources = [
+        LeRobotDataset(**_write_dataset(tmp_path / name, FEATURES, fps=10), episodes=[1])
+        for name in ("a", "b", "c")
+    ]
+    dataset = MultiLeRobotDataset(sources)
+    indices = [-1, 0, -len(dataset), 8, 3, 8]
+    expected = default_collate([dataset[idx] for idx in indices])
+    reads = []
+    for source in sources:
+        read = Mock(wraps=source.__getitems__)
+        monkeypatch.setattr(source, "__getitems__", read)
+        reads.append(read)
+
+    assert dataset.__getitems__([]) == []
+    for invalid in (len(dataset), -len(dataset) - 1):
+        with pytest.raises(IndexError):
+            dataset.__getitems__([0, invalid])
+
+    batch = next(iter(DataLoader(dataset, batch_sampler=[indices])))
+    reads[0].assert_called_once_with([0, 0, 3])
+    reads[1].assert_not_called()
+    reads[2].assert_called_once_with([3, 0, 0])
+    assert batch.keys() == expected.keys()
+    assert batch["dataset_index"].dtype == torch.long
+    assert all(np.array_equal(batch[key], value) for key, value in expected.items())
+
+
+def test_multi_dataset_augments_in_requested_order(tmp_path, monkeypatch):
+    generator = torch.Generator()
+
+    def augment(image):
+        return image + torch.rand((), generator=generator)
+
+    sources = [
+        LeRobotDataset(**_write_dataset(tmp_path / name, FEATURES, fps=10), image_transforms=augment)
+        for name in ("a", "b")
+    ]
+    dataset = MultiLeRobotDataset(sources)
+    indices = [8, 0, 8, -1, 0]
+    generator.manual_seed(123)
+    expected = [dataset[idx] for idx in indices]
+    reads = []
+    for source in sources:
+        read = Mock(wraps=source.reader.iter_items)
+        monkeypatch.setattr(source.reader, "iter_items", read)
+        reads.append(read)
+    generator.manual_seed(123)
+    actual = dataset.__getitems__(indices)
+    reads[0].assert_called_once_with([0, 0])
+    reads[1].assert_called_once_with([0, 0, 7])
+    assert not torch.equal(actual[0][CAMERA], actual[2][CAMERA])
+    for sample, reference in zip(actual, expected, strict=True):
+        assert torch.equal(sample[CAMERA], reference[CAMERA])
+
+
+def test_multi_dataset_preserves_custom_reads(tmp_path, monkeypatch):
+    class CustomDataset(LeRobotDataset):
+        def __getitem__(self, idx):
+            return {**super().__getitem__(idx), "task": "custom dataset"}
+
+    class CustomMulti(MultiLeRobotDataset):
+        def __getitem__(self, idx):
+            return {**super().__getitem__(idx), "task": "custom multi"}
+
+    class CustomReader(DatasetReader):
+        def get_items(self, indices):
+            return [{**sample, "task": "custom reader"} for sample in super().get_items(indices)]
+
+    class CustomScalarReader(DatasetReader):
+        def get_item(self, idx):
+            return {**super().get_item(idx), "task": "custom scalar"}
+
+    first = CustomDataset(**_write_dataset(tmp_path / "a", FEATURES, fps=10))
+    monkeypatch.setattr("lerobot.datasets.lerobot_dataset.DatasetReader", CustomReader)
+    second = LeRobotDataset(**_write_dataset(tmp_path / "b", FEATURES, fps=10), image_transforms=lambda x: x)
+    monkeypatch.setattr("lerobot.datasets.lerobot_dataset.DatasetReader", CustomScalarReader)
+    third = LeRobotDataset(**_write_dataset(tmp_path / "c", FEATURES, fps=10))
+    sources = [first, second, third]
+    loader = DataLoader(MultiLeRobotDataset(sources), batch_sampler=[[0, 8, 16]])
+    assert next(iter(loader))["task"] == ["custom dataset", "custom reader", "custom scalar"]
+    loader = DataLoader(CustomMulti(sources), batch_sampler=[[0, 8]])
+    assert next(iter(loader))["task"] == ["custom multi", "custom multi"]
 
 
 @pytest.mark.parametrize(
