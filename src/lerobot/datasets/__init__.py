@@ -71,7 +71,7 @@ from .language import (
 )
 from .language_render import render_sample
 from .lerobot_dataset import LeRobotDataset
-from .multi_dataset import MultiLeRobotDataset
+from .multi_dataset import MultiLeRobotDataset, MultiLeRobotDatasetMetadata, MultiLeRobotDatasetSchema
 from .pipeline_features import aggregate_pipeline_dataset_features, create_initial_features
 from .pyav_utils import check_video_encoder_parameters_pyav, detect_available_encoders_pyav
 from .recipe import TrainingRecipe, render_message_turns, resolve_recipe_override
@@ -145,6 +145,8 @@ __all__ = [
     "LeRobotDatasetMetadata",
     "LeRobotDatasetSchema",
     "MultiLeRobotDataset",
+    "MultiLeRobotDatasetMetadata",
+    "MultiLeRobotDatasetSchema",
     "PERSISTENT_STYLES",
     "RunningQuantileStats",
     "SAY_TOOL_SCHEMA",
