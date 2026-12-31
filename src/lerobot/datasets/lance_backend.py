@@ -33,6 +33,7 @@ import json
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
 from functools import partial
 from itertools import batched
 from pathlib import Path
@@ -51,7 +52,7 @@ if TYPE_CHECKING or _lancedb_available:
     from lancedb.table import Table
 
 from .dataset_metadata import LeRobotDatasetMetadata
-from .dataset_reader import BaseDatasetReader
+from .dataset_reader import _BatchedDatasetReader
 from .depth_utils import dequantize_depth
 from .feature_utils import check_delta_timestamps, get_delta_indices
 
@@ -175,7 +176,7 @@ def _opened[T](resource: T | None) -> T:
     return resource
 
 
-class LanceDatasetReader(BaseDatasetReader):
+class LanceDatasetReader(_BatchedDatasetReader):
     """Dataset reader serving Lance-formatted LeRobot datasets.
 
     Instantiated by :class:`LeRobotDataset` through the reader lookup table
@@ -421,10 +422,7 @@ class LanceDatasetReader(BaseDatasetReader):
     def absolute_to_relative_idx(self) -> Mapping[int, int] | None:
         return self._subset_index_mapping
 
-    def get_item(self, idx: int) -> dict:
-        return self.get_items([idx])[0]
-
-    def get_items(self, indices: list[int]) -> list[dict]:
+    def iter_items(self, indices: list[int]) -> Iterator[dict]:
         """Batched fetch: one deduplicated frames-table read and one blob fetch per batch."""
         self._ensure_open()
         plans = self._plan_batch(indices)
@@ -441,18 +439,26 @@ class LanceDatasetReader(BaseDatasetReader):
 
         columns = self._fetch_rows(rows)
         items = [self._build_item(plan, columns, row_pos) for plan in plans]
+        # Deduplicated rows share nested messages. Only repeated indices need their own copy.
+        if self._language_keys:
+            seen: set[int] = set()
+            for plan, item in zip(plans, items, strict=True):
+                if plan["abs_idx"] in seen:
+                    for key in self._language_keys:
+                        item[key] = deepcopy(item[key])
+                seen.add(plan["abs_idx"])
 
         if prepared_future is not None:
             decoded = self._decode_videos(plans, columns, row_pos, prepared_future.result())
             for item, frames in zip(items, decoded, strict=True):
                 item.update(frames)
-        if self._image_transforms is not None:
-            for item in items:
+        for item in items:
+            if self._image_transforms is not None:
                 for cam_key in self.meta.camera_keys:
                     if cam_key in self.meta.depth_keys:
                         continue
                     item[cam_key] = self._image_transforms(item[cam_key])
-        return items
+            yield item
 
     def _plan_file_windows(self, plans: list[_SamplePlan]) -> dict[tuple, list[tuple[int, int]]]:
         """Map each batch sample's video windows to (file key -> frame spans).

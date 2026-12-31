@@ -15,6 +15,7 @@
 
 import logging
 from bisect import bisect_right
+from collections import defaultdict
 from collections.abc import Sequence
 from itertools import accumulate
 from typing import Any
@@ -133,8 +134,32 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
     def __len__(self) -> int:
         return self.num_frames
 
-    def __getitem__(self, idx: int) -> dict[str, Any]:
+    def _resolve_index(self, idx: int) -> tuple[int, int]:
         idx = range(len(self))[idx]  # negative indices count from the end
         dataset_index = bisect_right(self._offsets, idx) - 1
-        sample = self.datasets[dataset_index][idx - self._offsets[dataset_index]]
+        return dataset_index, idx - self._offsets[dataset_index]
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        dataset_index, local_index = self._resolve_index(idx)
+        sample = self.datasets[dataset_index][local_index]
         return {**sample, "dataset_index": torch.tensor(dataset_index)}
+
+    def __getitems__(self, indices: list[int]) -> list[dict[str, Any]]:
+        """Read once per dataset and return samples in the requested order, including duplicates."""
+        if type(self).__getitem__ is not MultiLeRobotDataset.__getitem__:
+            return [self[idx] for idx in indices]
+
+        groups: dict[int, list[int]] = defaultdict(list)
+        order = []
+        for idx in indices:
+            dataset_index, local_index = self._resolve_index(idx)
+            groups[dataset_index].append(local_index)
+            order.append(dataset_index)
+
+        batches = {
+            i: self.datasets[i]._iter_items(local_indices, interleaved=len(groups) > 1)
+            for i, local_indices in groups.items()
+        }
+        return [
+            {**next(batches[i]), "dataset_index": torch.scalar_tensor(i, dtype=torch.long)} for i in order
+        ]

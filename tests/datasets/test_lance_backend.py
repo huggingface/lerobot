@@ -925,6 +925,12 @@ def test_language_columns_parity(tmp_path, lerobot_dataset_factory):
             {k: v for k, v in up_item.items() if k not in LANGUAGE_COLUMNS},
         )
 
+    first, _, repeated = lance_ds.__getitems__([0, 4, 0])
+    first[LANGUAGE_PERSISTENT][0]["content"] = "changed"
+    first[LANGUAGE_EVENTS][0]["tool_calls"][0]["text"] = "changed"
+    for key in LANGUAGE_COLUMNS:
+        assert repeated[key] == upstream[0][key]
+
 
 def test_materialize_meta_rejects_escaping_paths(tmp_path):
     """A meta table entry with an absolute or traversing path must not escape the cache."""
