@@ -380,10 +380,10 @@ def extract_path_fields_from_config(config_path: str, path_fields: list[str]) ->
     suffix = config_file.suffix.lower()
 
     if suffix in (".yaml", ".yml"):
-        with open(config_file) as f:
+        with open(config_file, encoding="utf-8") as f:
             config_data = yaml.safe_load(f)
     elif suffix == ".json":
-        with open(config_file) as f:
+        with open(config_file, encoding="utf-8") as f:
             config_data = json.load(f)
     else:
         return config_path

@@ -155,7 +155,7 @@ class TrainingRecipe:
         """Load a :class:`TrainingRecipe` from a YAML file at ``path``."""
         import yaml
 
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f)
         if not isinstance(data, dict):
             raise ValueError(f"Recipe YAML must contain a mapping at the top level: {path}")
