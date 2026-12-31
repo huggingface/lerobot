@@ -42,6 +42,7 @@ from .default import (
     DatasetConfig,
     EvalConfig,
     JobConfig,
+    MultiDatasetConfig,
     PeftConfig,
     TrackioConfig,
 )
@@ -164,7 +165,7 @@ def _migrate_legacy_imagenet_stats(config: dict[str, Any]) -> dict[str, Any] | N
 
 @dataclass
 class TrainPipelineConfig(HubMixin):
-    dataset: DatasetConfig
+    dataset: DatasetConfig | MultiDatasetConfig
     env: envs.EnvConfig | None = None
     policy: PreTrainedConfig | None = None
     reward_model: RewardModelConfig | None = None
@@ -324,6 +325,9 @@ class TrainPipelineConfig(HubMixin):
         # `base_model`); the resumed weights and processors load from `checkpoint_path`.
 
     def validate(self) -> None:
+        if isinstance(self.dataset, MultiDatasetConfig):
+            raise NotImplementedError("Training on multiple datasets is not supported yet.")
+
         available_contexts = multiprocessing.get_all_start_methods()
         if (
             self.dataloader_multiprocessing_context is not None

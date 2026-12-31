@@ -46,7 +46,7 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
 from lerobot import __version__
-from lerobot.configs import PolicyFeature, PreTrainedConfig, RewardModelConfig
+from lerobot.configs import DatasetConfig, PolicyFeature, PreTrainedConfig, RewardModelConfig
 from lerobot.configs.train import CheckpointFormat, TrainPipelineConfig
 from lerobot.distributed import (
     is_main_process,
@@ -969,7 +969,7 @@ def generate_model_card(
         pipeline_tag="robotics",
         tags=list(tags.union(model_cfg.tags or [])),
         model_name=model_type,
-        datasets=cfg.dataset.repo_id if cfg is not None else None,
+        datasets=cfg.dataset.repo_id if cfg is not None and isinstance(cfg.dataset, DatasetConfig) else None,
         base_model=base_model,
         base_model_relation="adapter" if base_model and getattr(model_cfg, "use_peft", False) else None,
     )

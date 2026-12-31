@@ -59,11 +59,12 @@ from lerobot.common.train_utils import (
     should_save_checkpoint,
     update_last_checkpoint,
 )
-from lerobot.configs import EvalConfig, JobConfig, RewardModelConfig, parser
+from lerobot.configs import EvalConfig, JobConfig, MultiDatasetConfig, RewardModelConfig, parser
 from lerobot.configs.train import CheckpointFormat, TrainPipelineConfig
 from lerobot.datasets import (
     EpisodeAwareSampler,
     LeRobotDataset,
+    MultiLeRobotDataset,
     StreamingLeRobotDataset,
     compute_sampler_state,
     make_train_eval_datasets,
@@ -134,6 +135,7 @@ def _make_image_augmentation(
     which would drop un-prefixed camera keys (such as `image`) and custom columns before `rename_map`
     gets to see them.
     """
+    assert not isinstance(cfg.dataset, MultiDatasetConfig)  # validate() rejects multiple datasets
     image_transforms = cfg.dataset.image_transforms
     if not (image_transforms.enable and image_transforms.backend == "gpu"):
         return None
@@ -341,6 +343,7 @@ def make_dataloaders(
         tuple[torch.utils.data.DataLoader, torch.utils.data.DataLoader | None]: The train
         dataloader and the eval dataloader (None when no eval split exists).
     """
+    assert not isinstance(cfg.dataset, MultiDatasetConfig)  # validate() rejects multiple datasets
     active_cfg = cfg.trainable_config
     if not cfg.dataset.streaming:
         if isinstance(dataset, StreamingLeRobotDataset):
@@ -543,6 +546,7 @@ def train(cfg: TrainPipelineConfig) -> None:
     require_package("accelerate", extra="training")
 
     cfg.validate()  # all fail-fasts fire here, before any distributed init
+    assert not isinstance(cfg.dataset, MultiDatasetConfig)  # validate() rejects multiple datasets
 
     # --- engine & topology --------------------------------------------------------------------
     # The factory is the ONLY accelerate configuration site: it guards against env-var
@@ -579,6 +583,7 @@ def train(cfg: TrainPipelineConfig) -> None:
     accelerator.wait_for_everyone()
     if not is_main_process():
         dataset, eval_dataset = make_train_eval_datasets(cfg)
+    assert not isinstance(dataset, MultiLeRobotDataset)
 
     schema = dataset.schema
 
