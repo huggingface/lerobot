@@ -525,7 +525,7 @@ class TrainPipelineConfig(HubMixin):
         # Legacy migrations (RA-BC fields, pre-Trackio `wandb` section) only apply to framework-saved
         # checkpoints (always JSON). Hand-written YAML/TOML configs are expected to use the current schema.
         if config_file is not None and config_file.endswith(".json"):
-            with open(config_file) as f:
+            with open(config_file, encoding="utf-8") as f:
                 config = json.load(f)
             updated = False
             if is_checkpoint:
