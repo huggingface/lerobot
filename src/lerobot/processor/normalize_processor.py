@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import logging
+import math
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -34,6 +36,8 @@ from lerobot.utils.constants import ACTION
 
 from .converters import from_tensor_to_numpy, to_tensor
 from .pipeline import PolicyProcessorPipeline, ProcessorStep, ProcessorStepRegistry
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -84,6 +88,10 @@ class _NormalizationMixin:
             calculations.
         normalize_observation_keys: An optional set of keys to selectively apply
             normalization to specific observation features.
+        min_spread: Optional mapping from feature key to a positive minimum
+            denominator spread (scalar or per-coordinate list) used to prevent
+            near-zero spreads on constant/idle dimensions from amplifying small
+            rollout jitter. Disabled (``None``) by default.
         _tensor_stats: An internal dictionary holding the normalization statistics as
             PyTorch tensors.
         _stats_explicitly_provided: Internal flag tracking whether stats were explicitly
@@ -97,9 +105,11 @@ class _NormalizationMixin:
     dtype: torch.dtype | None = None
     eps: float = 1e-8
     normalize_observation_keys: set[str] | None = None
+    min_spread: dict[str, float | list[float]] | None = None
 
     _tensor_stats: dict[str, dict[str, Tensor]] = field(default_factory=dict, init=False, repr=False)
     _stats_explicitly_provided: bool = field(default=False, init=False, repr=False)
+    _warned_min_spread: set[tuple[str, str]] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self):
         """
@@ -136,6 +146,60 @@ class _NormalizationMixin:
             self.dtype = torch.float32
         self._tensor_stats = to_tensor(self.stats, device=self.device, dtype=self.dtype)
         self._reshape_visual_stats()
+        if self.min_spread is not None:
+            self._validate_min_spread()
+
+    def _validate_min_spread(self) -> None:
+        """Validate that all configured ``min_spread`` values are finite and strictly positive."""
+        assert self.min_spread is not None
+        for key, value in self.min_spread.items():
+            values = value if isinstance(value, (list, tuple)) else [value]
+            if not values:
+                raise ValueError(f"min_spread for '{key}' must not be empty.")
+            for item in values:
+                if (
+                    isinstance(item, bool)
+                    or not isinstance(item, (int, float))
+                    or not math.isfinite(item)
+                    or item <= 0
+                ):
+                    raise ValueError(
+                        f"min_spread values for '{key}' must be finite positive numbers, got {item!r}."
+                    )
+
+    def _apply_min_spread(self, denom: Tensor, key: str, norm_mode: NormalizationMode) -> Tensor:
+        """Floor a normalization denominator with ``min_spread[key]`` and warn once per feature/mode."""
+        if not self.min_spread or key not in self.min_spread:
+            return denom
+        raw_floor = self.min_spread[key]
+        floor_tensor = torch.as_tensor(raw_floor, device=denom.device, dtype=denom.dtype)
+        if floor_tensor.ndim == 1 and denom.ndim > 1 and denom.shape[-1] != floor_tensor.shape[0]:
+            floor_tensor = floor_tensor.reshape(-1, *([1] * (denom.ndim - 1)))
+        affected = denom < floor_tensor
+        if affected.any():
+            floored = torch.maximum(denom, floor_tensor)
+            warn_key = (key, norm_mode.value)
+            if warn_key not in self._warned_min_spread:
+                self._warned_min_spread.add(warn_key)
+                if denom.ndim == 0:
+                    indices = [0]
+                    orig_vals = [float(denom.item())]
+                    eff_vals = [float(floored.item())]
+                else:
+                    coords = affected.nonzero(as_tuple=False)
+                    indices = [int(c[0]) if c.numel() == 1 else tuple(c.tolist()) for c in coords]
+                    orig_vals = [float(v) for v in denom[affected].detach().cpu().tolist()]
+                    eff_vals = [float(v) for v in floored[affected].detach().cpu().tolist()]
+                logger.warning(
+                    "Applied min_spread floor for '%s' (%s) at indices %s: spread %s -> %s.",
+                    key,
+                    norm_mode.value,
+                    indices,
+                    orig_vals,
+                    eff_vals,
+                )
+            return floored
+        return denom
 
     def _reshape_visual_stats(self) -> None:
         """Reshape flat ``(C,)`` visual stats to ``(C, 1, 1)`` for image broadcasting.
@@ -264,6 +328,10 @@ class _NormalizationMixin:
         }
         if self.normalize_observation_keys is not None:
             config["normalize_observation_keys"] = sorted(self.normalize_observation_keys)
+        if self.min_spread is not None:
+            config["min_spread"] = {
+                k: list(v) if isinstance(v, (list, tuple)) else float(v) for k, v in self.min_spread.items()
+            }
         return config
 
     def _normalize_observation(self, observation: RobotObservation, inverse: bool) -> dict[str, Tensor]:
@@ -359,7 +427,7 @@ class _NormalizationMixin:
 
             mean, std = stats["mean"], stats["std"]
             # Avoid division by zero by adding a small epsilon.
-            denom = std + self.eps
+            denom = self._apply_min_spread(std + self.eps, key, norm_mode)
             if inverse:
                 return tensor * std + mean
             return (tensor - mean) / denom
@@ -380,6 +448,7 @@ class _NormalizationMixin:
             denom = torch.where(
                 denom == 0, torch.tensor(self.eps, device=tensor.device, dtype=tensor.dtype), denom
             )
+            denom = self._apply_min_spread(denom, key, norm_mode)
             if inverse:
                 # Map from [-1, 1] back to [min, max]
                 return (tensor + 1) / 2 * denom + min_val
@@ -399,6 +468,7 @@ class _NormalizationMixin:
             denom = torch.where(
                 denom == 0, torch.tensor(self.eps, device=tensor.device, dtype=tensor.dtype), denom
             )
+            denom = self._apply_min_spread(denom, key, norm_mode)
             if inverse:
                 return (tensor + 1.0) * denom / 2.0 + q01
             return 2.0 * (tensor - q01) / denom - 1.0
@@ -416,6 +486,7 @@ class _NormalizationMixin:
             denom = torch.where(
                 denom == 0, torch.tensor(self.eps, device=tensor.device, dtype=tensor.dtype), denom
             )
+            denom = self._apply_min_spread(denom, key, norm_mode)
             if inverse:
                 return (tensor + 1.0) * denom / 2.0 + q10
             return 2.0 * (tensor - q10) / denom - 1.0
@@ -444,6 +515,7 @@ class NormalizerProcessorStep(_NormalizationMixin, ProcessorStep):
         *,
         normalize_observation_keys: set[str] | None = None,
         eps: float = 1e-8,
+        min_spread: dict[str, float | list[float]] | None = None,
         device: torch.device | str | None = None,
     ) -> NormalizerProcessorStep:
         """
@@ -466,6 +538,7 @@ class NormalizerProcessorStep(_NormalizationMixin, ProcessorStep):
             stats=dataset.meta.stats,
             normalize_observation_keys=normalize_observation_keys,
             eps=eps,
+            min_spread=min_spread,
             device=device,
         )
 

@@ -2136,3 +2136,99 @@ def test_stats_reconstruction_after_load_state_dict():
         new_result[TransitionKey.OBSERVATION][OBS_STATE],
     )
     torch.testing.assert_close(original_result[TransitionKey.ACTION], new_result[TransitionKey.ACTION])
+
+
+def test_min_spread_mean_std_prevents_blowup_and_warns_once(caplog):
+    """Near-zero std on an idle joint is floored by min_spread with a single warning."""
+    features = {OBS_STATE: PolicyFeature(FeatureType.STATE, (2,))}
+    norm_map = {FeatureType.STATE: NormalizationMode.MEAN_STD}
+    stats = {
+        OBS_STATE: {
+            "mean": np.array([0.0, 0.0], dtype=np.float32),
+            "std": np.array([2.0, 1.48e-6], dtype=np.float32),
+        }
+    }
+    sample = create_transition(observation={OBS_STATE: torch.tensor([1.0, 0.2], dtype=torch.float32)})
+
+    # Default (disabled) leaves existing behavior untouched.
+    default_step = NormalizerProcessorStep(features=features, norm_map=norm_map, stats=stats)
+    assert "min_spread" not in default_step.get_config()
+    default_out = default_step(sample)[TransitionKey.OBSERVATION][OBS_STATE]
+    assert default_out[1].item() > 100_000
+
+    # Opt-in floor protects only the idle coordinate and warns once across repeated calls.
+    step = NormalizerProcessorStep(
+        features=features, norm_map=norm_map, stats=stats, min_spread={OBS_STATE: 1.0}
+    )
+    with caplog.at_level("WARNING", logger="lerobot.processor.normalize_processor"):
+        out1 = step(sample)[TransitionKey.OBSERVATION][OBS_STATE]
+        out2 = step(sample)[TransitionKey.OBSERVATION][OBS_STATE]
+
+    assert torch.allclose(out1, out2)
+    assert torch.isclose(out1[0], torch.tensor(1.0 / (2.0 + 1e-8)))
+    assert torch.isclose(out1[1], torch.tensor(0.2), atol=1e-6)
+    warnings = [r for r in caplog.records if "min_spread" in r.message]
+    assert len(warnings) == 1
+    assert "[1]" in warnings[0].message
+
+
+@pytest.mark.parametrize(
+    "mode, stats_entry",
+    [
+        (NormalizationMode.MIN_MAX, {"min": [0.0, 5.0], "max": [2.0, 5.0]}),
+        (NormalizationMode.QUANTILES, {"q01": [0.0, 5.0], "q99": [2.0, 5.0]}),
+        (NormalizationMode.QUANTILE10, {"q10": [0.0, 5.0], "q90": [2.0, 5.0]}),
+    ],
+)
+def test_min_spread_range_modes_keep_anchoring(mode, stats_entry):
+    """Range-based modes keep min/q01/q10 anchored at -1 while flooring zero spread."""
+    features = {OBS_STATE: PolicyFeature(FeatureType.STATE, (2,))}
+    norm_map = {FeatureType.STATE: mode}
+    stats = {OBS_STATE: stats_entry}
+    step = NormalizerProcessorStep(
+        features=features, norm_map=norm_map, stats=stats, min_spread={OBS_STATE: [1.0, 2.0]}
+    )
+
+    anchored = create_transition(observation={OBS_STATE: torch.tensor([0.0, 5.0], dtype=torch.float32)})
+    assert torch.allclose(step(anchored)[TransitionKey.OBSERVATION][OBS_STATE], torch.tensor([-1.0, -1.0]))
+
+    jittered = create_transition(observation={OBS_STATE: torch.tensor([1.0, 5.2], dtype=torch.float32)})
+    assert torch.allclose(
+        step(jittered)[TransitionKey.OBSERVATION][OBS_STATE], torch.tensor([0.0, -0.8]), atol=1e-6
+    )
+
+
+def test_min_spread_config_round_trip(tmp_path):
+    """min_spread is persisted in processor config and restored on reload."""
+    features = {OBS_STATE: PolicyFeature(FeatureType.STATE, (2,))}
+    norm_map = {FeatureType.STATE: NormalizationMode.MEAN_STD}
+    stats = {OBS_STATE: {"mean": [0.0, 0.0], "std": [1.0, 0.0]}}
+    step = NormalizerProcessorStep(
+        features=features, norm_map=norm_map, stats=stats, min_spread={OBS_STATE: [0.5, 1.0]}
+    )
+    pipeline = DataProcessorPipeline(steps=[step], name="min_spread_test")
+    save_dir = tmp_path / "pipeline"
+    pipeline.save_pretrained(save_dir)
+
+    loaded = DataProcessorPipeline.from_pretrained(save_dir, config_filename="min_spread_test.json")
+    loaded_step = loaded.steps[0]
+    assert loaded_step.min_spread == {OBS_STATE: [0.5, 1.0]}
+    sample = create_transition(observation={OBS_STATE: torch.tensor([0.0, 0.25], dtype=torch.float32)})
+    assert torch.allclose(
+        loaded_step(sample)[TransitionKey.OBSERVATION][OBS_STATE], torch.tensor([0.0, 0.25]), atol=1e-6
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [0.0, -1.0, float("nan"), float("inf"), True, [], [1.0, 0.0]],
+)
+def test_min_spread_rejects_invalid_values(bad_value):
+    """min_spread validates that values are non-empty finite strictly positive numbers."""
+    features = {OBS_STATE: PolicyFeature(FeatureType.STATE, (2,))}
+    norm_map = {FeatureType.STATE: NormalizationMode.MEAN_STD}
+    stats = {OBS_STATE: {"mean": [0.0, 0.0], "std": [1.0, 1.0]}}
+    with pytest.raises(ValueError, match="min_spread"):
+        NormalizerProcessorStep(
+            features=features, norm_map=norm_map, stats=stats, min_spread={OBS_STATE: bad_value}
+        )
