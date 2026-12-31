@@ -32,6 +32,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_QUANTILES = [0.01, 0.10, 0.50, 0.90, 0.99]
 
 
+def _validate_quantiles(quantiles: list[float]) -> None:
+    for q in quantiles:
+        if not 0 <= q <= 1:
+            raise ValueError(f"Quantiles must be in [0, 1], got {q}")
+
+
 class RunningQuantileStats:
     """
     Maintains running statistics for batches of vectors, including mean,
@@ -40,6 +46,10 @@ class RunningQuantileStats:
     Statistics are computed per feature dimension and updated incrementally
     as new batches are observed. Quantiles are estimated using histograms,
     which adapt dynamically if the observed data range expands.
+
+    Args:
+        quantile_list: Quantile probabilities in [0, 1]. Defaults to DEFAULT_QUANTILES.
+        num_quantile_bins: Number of histogram bins per feature dimension.
     """
 
     def __init__(self, quantile_list: list[float] | None = None, num_quantile_bins: int = 5000) -> None:
@@ -53,7 +63,8 @@ class RunningQuantileStats:
         self._bin_edges: list[np.ndarray] | None = None
         self._num_quantile_bins = num_quantile_bins
 
-        self._quantile_list = quantile_list if quantile_list is not None else DEFAULT_QUANTILES
+        self._quantile_list = list(quantile_list if quantile_list is not None else DEFAULT_QUANTILES)
+        _validate_quantiles(self._quantile_list)
         self._quantile_keys = [f"q{int(q * 100):02d}" for q in self._quantile_list]
 
     def update(self, batch: np.ndarray) -> None:
@@ -434,6 +445,7 @@ def _compute_basic_stats(
     """
     if quantile_list is None:
         quantile_list = DEFAULT_QUANTILES
+    _validate_quantiles(quantile_list)
     quantile_list_keys = [f"q{int(q * 100):02d}" for q in quantile_list]
 
     stats = {
@@ -473,6 +485,7 @@ def get_feature_stats(
             - (1,): For computing across features
             - None: For global statistics over entire array
         keepdims: If True, reduced axes are kept as dimensions with size 1
+        quantile_list: Quantile probabilities in [0, 1]. Defaults to DEFAULT_QUANTILES.
 
     Returns:
         Dictionary containing:
@@ -519,6 +532,7 @@ def compute_episode_stats(
             - For images/videos: list of file paths
             - For numerical data: numpy arrays
         features: Dictionary describing each feature's dtype and shape
+        quantile_list: Quantile probabilities in [0, 1]. Defaults to DEFAULT_QUANTILES.
 
     Returns:
         Dictionary mapping feature names to their statistics dictionaries.
