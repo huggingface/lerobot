@@ -1837,8 +1837,9 @@ def recompute_stats(
     if relative_action and ACTION in features and OBS_STATE in features:
         if relative_exclude_joints is None:
             relative_exclude_joints = ["gripper"]
+        # The HF transform decodes entire rows on column access, including embedded images.
         relative_action_stats = compute_relative_action_stats(
-            hf_dataset=dataset.hf_dataset,
+            hf_dataset=dataset.select_columns([ACTION, OBS_STATE, "episode_index"]),
             features=features,
             chunk_size=chunk_size,
             exclude_joints=relative_exclude_joints,
@@ -1858,7 +1859,9 @@ def recompute_stats(
     numeric_keys = [k for k, v in features_to_compute.items() if v["dtype"] not in ["image", "video"]]
 
     for parquet_path in tqdm(parquet_files, desc="Computing stats from data files"):
-        df = pd.read_parquet(parquet_path)
+        # ParquetFile.read skips requested columns that are absent from an individual shard.
+        with pq.ParquetFile(parquet_path) as parquet_file:
+            df = parquet_file.read(columns=["episode_index", *numeric_keys]).to_pandas()
 
         for ep_idx in sorted(df["episode_index"].unique()):
             ep_df = df[df["episode_index"] == ep_idx]

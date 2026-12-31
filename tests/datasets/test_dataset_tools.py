@@ -40,15 +40,16 @@ from lerobot.datasets.dataset_tools import (
     merge_datasets,
     modify_features,
     modify_tasks,
+    recompute_stats,
     reencode_dataset,
     remove_feature,
     split_dataset,
 )
-from lerobot.datasets.io_utils import load_episodes, load_info
+from lerobot.datasets.io_utils import load_episodes, load_info, load_stats
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from tests.datasets.test_video_encoding import require_h264, require_hevc, require_libsvtav1
 from tests.fixtures.constants import DEFAULT_FPS, DUMMY_DEPTH_FEATURES, DUMMY_DEPTH_KEY, DUMMY_REPO_ID
-from tests.fixtures.dataset_factories import add_frames
+from tests.fixtures.dataset_factories import LeRobotDatasetFactory, add_frames
 
 pytestmark = pytest.mark.dataset
 
@@ -708,6 +709,55 @@ def test_complex_workflow_integration(sample_dataset, tmp_path):
     assert len(merged) == 40
     sample_item = merged[0]
     assert "reward" in sample_item
+
+
+def test_recompute_stats_projects_numeric_columns(sample_dataset: LeRobotDataset) -> None:
+    """Recomputing numeric stats should not read embedded camera images from Parquet."""
+    expected = sample_dataset.meta.stats
+    image_key = "observation.images.top"
+    sample_dataset.meta.stats = {image_key: expected[image_key]}
+    with patch.object(pq.ParquetFile, "read", autospec=True, side_effect=pq.ParquetFile.read) as read:
+        recompute_stats(sample_dataset)
+
+    assert read.called
+    for call in read.call_args_list:
+        assert set(call.kwargs["columns"]) == {"episode_index", "action", "observation.state"}
+    stats = load_stats(sample_dataset.root)
+    assert stats is not None
+    for key in ("action", "observation.state"):
+        np.testing.assert_allclose(stats[key]["mean"], expected[key]["mean"], atol=1e-7)
+    np.testing.assert_equal(stats[image_key], expected[image_key])
+
+
+def test_recompute_relative_stats_does_not_decode_images(
+    tmp_path: Path, empty_lerobot_dataset_factory: LeRobotDatasetFactory
+) -> None:
+    """The relative-action pass only needs actions, states and episode indices."""
+    features = {
+        "action": {"dtype": "float32", "shape": (2,), "names": ["joint", "gripper"]},
+        "observation.state": {"dtype": "float32", "shape": (2,), "names": ["joint", "gripper"]},
+        "observation.images.top": {"dtype": "image", "shape": (16, 16, 3), "names": None},
+    }
+    dataset = empty_lerobot_dataset_factory(root=tmp_path / "data", features=features, use_videos=False)
+    for i in range(3):
+        dataset.add_frame(
+            {
+                "action": np.array([i + 1, i], dtype=np.float32),
+                "observation.state": np.array([i, 5], dtype=np.float32),
+                "observation.images.top": np.zeros((16, 16, 3), dtype=np.uint8),
+                "task": "pick",
+            }
+        )
+    dataset.save_episode()
+    dataset.finalize()
+
+    with patch("datasets.Image.decode_example", side_effect=AssertionError("Unexpected image decode")):
+        recompute_stats(dataset, relative_action=True, chunk_size=2)
+
+    # Each chunk contains joint offsets [1, 2], while the gripper stays absolute.
+    np.testing.assert_allclose(dataset.meta.stats["action"]["mean"], [1.5, 1.0])
+    np.testing.assert_array_equal(dataset.meta.stats["action"]["count"], [4])
+    assert "observation.images.top" in dataset.hf_dataset.column_names
 
 
 def test_delete_episodes_preserves_stats(sample_dataset, tmp_path):
