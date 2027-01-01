@@ -85,7 +85,12 @@ def prepare_compiled_suffix_inputs(
         if pad_token_id is None:
             raise ValueError("Unable to resolve DM05 pad token id for compiled suffix padding.")
         pad_token_id = int(pad_token_id)
-        for key, value in {"input_ids": pad_token_id, "attention_mask": 0, "token_type_ids": 0}.items():
+        for key, value in {
+            "input_ids": pad_token_id,
+            "attention_mask": 0,
+            "token_type_ids": 0,
+            "history_mask": False,
+        }.items():
             tensor = call_inputs.get(key)
             if tensor is None:
                 continue
@@ -187,6 +192,9 @@ class DM05Policy(PreTrainedPolicy):
 
     config_class = DM05Config
     name = "dm05"
+    # The action expert accesses its decoder-layer weights directly, so its own
+    # forward is the FSDP gather boundary; VLM decoder layers use their forwards.
+    _fsdp_wrap_modules = ["PatchedGemma3DecoderLayer", "DM05ActionExpert"]
 
     def __init__(
         self,
@@ -388,6 +396,14 @@ class DM05Policy(PreTrainedPolicy):
             for key, value in batch.items()
             if key.startswith(MODEL_INPUT_PREFIX)
         }
+        for key in (
+            "history_slot_mask",
+            "history_separator_mask",
+            "history_token_id",
+            "history_separator_id",
+            "history_pad_id",
+        ):
+            model_inputs.pop(key, None)
         if "input_ids" not in model_inputs:
             raise ValueError(
                 f"DM05 requires a batch produced by its preprocessor pipeline; no {MODEL_INPUT_PREFIX}* "
