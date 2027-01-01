@@ -15,7 +15,7 @@
 
 import logging
 from bisect import bisect_right
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from itertools import accumulate
 from typing import Any
 
@@ -28,6 +28,7 @@ from lerobot.utils.constants import LANGUAGE_COLUMNS
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
 from .schema import LeRobotDatasetSchema
+from .streaming_dataset import StreamingLeRobotDataset
 
 logger = logging.getLogger(__name__)
 
@@ -138,3 +139,23 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
         dataset_index = bisect_right(self._offsets, idx) - 1
         sample = self.datasets[dataset_index][idx - self._offsets[dataset_index]]
         return {**sample, "dataset_index": torch.tensor(dataset_index)}
+
+
+class MultiStreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
+    """Streaming datasets that return the same features, read as one. Reading samples is not implemented yet."""
+
+    def __init__(self, datasets: Sequence[StreamingLeRobotDataset]):
+        self.datasets = list(datasets)
+        self.meta = MultiLeRobotDatasetMetadata([dataset.meta for dataset in self.datasets])
+        self.schema = MultiLeRobotDatasetSchema([dataset.schema for dataset in self.datasets])
+
+    @property
+    def num_frames(self) -> int:
+        return sum(dataset.num_frames for dataset in self.datasets)
+
+    @property
+    def num_episodes(self) -> int:
+        return sum(dataset.num_episodes for dataset in self.datasets)
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        raise NotImplementedError("Reading samples from multiple streaming datasets is not supported yet.")
