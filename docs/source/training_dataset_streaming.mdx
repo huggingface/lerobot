@@ -1,5 +1,11 @@
 # Training Dataset Streaming
 
+> [!WARNING]
+> Two options have "streaming" in their name, and they are independent:
+>
+> - `--dataset.streaming` is for **training**: it reads a dataset without downloading it first. See [Train with dataset streaming](./training_dataset_streaming).
+> - `--dataset.streaming_encoding` is for **recording**: it encodes the camera videos while you record. See [Encode video while recording](./streaming_video_encoding).
+
 Training-time dataset streaming lets `lerobot-train` consume a LeRobotDataset v3 without first
 downloading its complete Parquet and video payload. Enable it through the existing public switch:
 
@@ -10,10 +16,6 @@ lerobot-train \
   --policy.type=act \
   --output_dir=outputs/train/act_streaming
 ```
-
-This feature is independent of `--dataset.streaming_encoding=true`. `streaming_encoding` controls
-how videos are written while recording; `dataset.streaming` controls how an existing dataset is read
-during training. Recording and rollout encoders are not used by this training path.
 
 ## How an epoch is read
 

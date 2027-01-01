@@ -66,7 +66,7 @@ the same LeRobot training loop, dataset transforms, checkpoint saving, and
 logging. The difference is only how the initial policy weights and processor
 state are loaded.
 
-LeRobot disables dataset image augmentation by default. Keep
+LeRobot disables dataset [image augmentation](./image_transforms) by default. Keep
 `--dataset.image_transforms.enable=true` in MolmoAct2 training commands. The
 original MolmoAct2 transform recipe is not LeRobot's generic transform default,
 so the first command also pins its 95% crop, 5-degree rotation, and color

@@ -1,58 +1,8 @@
-# LeRobotDataset v3.0
+# Use datasets in Python
 
-`LeRobotDataset v3.0` is a standardized format for robot learning data. It provides unified access to multi-modal time-series data, sensorimotor signals and multi‑camera video, as well as rich metadata for indexing, search, and visualization on the Hugging Face Hub.
+`LeRobotDataset` is the Python class that loads, creates and streams LeRobot datasets. This page shows how to use it. For what a dataset contains and how its files are organized, read [What's in a LeRobot dataset](./datasets_explained) first.
 
-To see what a dataset in this format holds before reading about its layout, open one in the [LeRobot Dataset Visualizer](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/svla_so101_pickplace/episode_0): camera recordings, synchronized state and action charts, and every episode, in the browser. See [Explore a Dataset in the Browser](./using_dataset_tools#explore-a-dataset-in-the-browser).
-
-To learn how a dataset is organized first, read [What's in a LeRobot dataset](./datasets_explained). This page shows you how to:
-
-- Record a dataset and push it to the Hub
-- Load datasets for training with `LeRobotDataset`
-- Stream datasets without downloading using `StreamingLeRobotDataset`
-- Apply image transforms for data augmentation during training
-- Migrate existing `v2.1` datasets to `v3.0`
-- Experiment with other `LeRobotDataset` formats and implementations like Lance
-
-## What’s new in `v3`
-
-- **File-based storage**: Many episodes per Parquet/MP4 file (v2 used one file per episode).
-- **Relational metadata**: Episode boundaries and lookups are resolved through metadata, not filenames.
-- **Hub-native streaming**: Consume datasets directly from the Hub with `StreamingLeRobotDataset`.
-- **Lower file-system pressure**: Fewer, larger files ⇒ faster initialization and fewer issues at scale.
-- **Unified organization**: Clean directory layout with consistent path templates across data and videos.
-- **Dataset storage backends**: Datasets can also be stored as [LanceDB](https://lancedb.com) tables for random access and indexing directly from object storage (see [LanceDB dataset backend](#lancedb-dataset-backend)).
-
-## Installation
-
-`LeRobotDataset v3.0` is included in `lerobot >= 0.4.0`. Follow the [Installation Guide](./installation) to install it.
-
-## Record a dataset
-
-Run the command below to record a dataset with the SO-101 and push to the Hub:
-
-```bash
-lerobot-record \
-  --robot.type=so101_follower \
-  --robot.port=/dev/tty.usbmodem585A0076841 \
-  --robot.id=my_follower \
-  --robot.cameras="{ front: {type: opencv, index_or_path: 0, width: 1920, height: 1080, fps: 30}}" \
-  --teleop.type=so101_leader \
-  --teleop.port=/dev/tty.usbmodem58760431551 \
-  --teleop.id=my_leader \
-  --display_data=true \
-  --dataset.repo_id=${HF_USER}/record-test \
-  --dataset.num_episodes=5 \
-  --dataset.single_task="Grab the black cube" \
-  --dataset.streaming_encoding=true \
-  --dataset.encoder_threads=2
-# Optional: --dataset.rgb_encoder.vcodec=auto
-```
-
-See [3. Record a dataset](./record_dataset) for more details.
-
-## Format design
-
-How a dataset is organized (episodes, frames, features, and the `meta/`, `data/` and `videos/` folders) is explained in [What's in a LeRobot dataset](./datasets_explained#how-its-stored).
+You need LeRobot installed with the `dataset` extra: see [Install LeRobot](./installation). To record a dataset on a robot, you don't need Python: see [3. Record a dataset](./record_dataset).
 
 ## Load a dataset for training
 
@@ -101,71 +51,73 @@ for batch in data_loader:
     # model.forward(batch)
 ```
 
+## Create a dataset in Python
+
+Use this to convert data you already have, in any format. Describe the features of your data, add the frames one at a time, and save each episode:
+
+```python
+import numpy as np
+from lerobot.datasets import LeRobotDataset
+
+# 1) Describe what each frame contains
+joints = ["shoulder.pos", "elbow.pos", "gripper.pos"]
+features = {
+    "observation.state": {"dtype": "float32", "shape": (3,), "names": joints},
+    "action": {"dtype": "float32", "shape": (3,), "names": joints},
+    "observation.images.front": {
+        "dtype": "video",
+        "shape": (480, 640, 3),
+        "names": ["height", "width", "channels"],
+    },
+}
+
+dataset = LeRobotDataset.create(repo_id="YOUR_USER/my_dataset", fps=30, features=features)
+
+# 2) Add your data. `my_episodes` is your own code that reads the original files.
+for episode in my_episodes:
+    for image, state, action in episode:
+        dataset.add_frame({
+            "observation.images.front": image,  # uint8 array of shape (480, 640, 3)
+            "observation.state": np.array(state, dtype=np.float32),
+            "action": np.array(action, dtype=np.float32),
+            "task": "Pick up the cube",
+        })
+    dataset.save_episode()
+
+# 3) Close the files, then upload
+dataset.finalize()
+dataset.push_to_hub()
+```
+
+LeRobot adds `timestamp`, `frame_index`, `episode_index`, `index` and `task_index` itself. The dataset is saved in `~/.cache/huggingface/lerobot/YOUR_USER/my_dataset`; pass `root` to `create()` to choose another folder.
+
+> [!WARNING]
+> Always call `finalize()` when you're done adding episodes. It writes the remaining episode metadata and closes the Parquet files. Without it, the files are incomplete and the dataset won't load.
+
+To convert a dataset of several terabytes on a SLURM cluster, start from the DROID scripts in [`examples/port_datasets`](https://github.com/huggingface/lerobot/tree/main/examples/port_datasets).
+
 ## Dataset scores
 
-A score holds values computed for frames, such as a reward model's progress prediction. Each
-score is stored in its own Parquet file, `scores/<name>.parquet`, next to `data/`, which is not
-modified.
-
-The usual way to write scores is to score the dataset with a reward model:
+A score holds values computed for each frame after recording, such as a reward model's progress predictions. Each score is stored in its own file, `scores/<name>.parquet`. Read one with `load_scores`:
 
 ```python
-from lerobot.datasets import LeRobotDataset
-from lerobot.rewards import score_dataset
-from lerobot.rewards.robometer import RobometerRewardModel
-from lerobot.rewards.robometer.scoring_robometer import make_robometer_frame_scorer
+from lerobot.datasets import LeRobotDataset, load_scores
 
-# Scores need a writable local copy of the dataset, not the Hub cache.
-dataset = LeRobotDataset("user/my_dataset", root="/path/to/local/dataset")
-model = RobometerRewardModel.from_pretrained("lerobot/Robometer-4B")
-
-score_dataset(dataset, make_robometer_frame_scorer(model), name="robometer")
+dataset = LeRobotDataset("user/my_dataset")
+scores = load_scores(dataset, "robometer")  # a datasets.Dataset, downloaded if needed
 ```
 
-This writes `scores/robometer.parquet` with one row per scored frame. The values below are
-illustrative:
+To compute scores with a reward model, see [Offline Reward-Model Scoring](./reward_scoring).
 
-| index | episode_index | frame_index | robometer.progress | robometer.success_probability |
-| ----- | ------------- | ----------- | ------------------ | ----------------------------- |
-| 0     | 0             | 0           | 0.02               | 0.01                          |
-| 1     | 0             | 1           | 0.05               | 0.01                          |
-| ...   | ...           | ...         | ...                | ...                           |
-| 300   | 1             | 0           | 0.03               | 0.02                          |
+## Stream a dataset
 
-`episode_index` and `frame_index` identify the frame. `index` is the frame's position in the whole
-dataset when it was scored. Read a score back with `load_scores`:
+> [!WARNING]
+> Two options have "streaming" in their name, and they are independent:
+>
+> - `--dataset.streaming` is for **training**: it reads a dataset without downloading it first. See [Train with dataset streaming](./training_dataset_streaming).
+> - `--dataset.streaming_encoding` is for **recording**: it encodes the camera videos while you record. See [Encode video while recording](./streaming_video_encoding).
 
-```python
-from lerobot.datasets import list_scores, load_scores
-
-list_scores(dataset)  # ["robometer"]
-scores = load_scores(dataset, "robometer")  # a datasets.Dataset
-
-# Load only the columns you need.
-progress = load_scores(
-    dataset, "robometer", columns=["episode_index", "frame_index", "robometer.progress"]
-)
-```
-
-See [Offline Reward-Model Scoring](./reward_scoring) for the `lerobot-score` command, resuming an
-interrupted run, scoring in parallel and uploading scores.
-
-## Stream a dataset during training
-
-Set `--dataset.streaming=true` to train without first downloading the dataset's Parquet and video
-files. Episodes are fetched on the fly into a bounded in-memory pool, and every selected frame is
-still visited exactly once per epoch:
-
-```bash
-lerobot-train \
-  --dataset.repo_id=yaak-ai/L2D-v3 \
-  --dataset.streaming=true \
-  --policy.type=act \
-  --output_dir=outputs/train/act_streaming
-```
-
-The same reader is available in Python, for Hub datasets and for datasets stored in an
-[HF Storage Bucket](https://huggingface.co/docs/hub/storage-buckets):
+`StreamingLeRobotDataset` reads a dataset without downloading it first, from the Hub or from an [HF Storage Bucket](https://huggingface.co/docs/hub/storage-buckets):
 
 ```python
 from lerobot.datasets import StreamingLeRobotDataset
@@ -174,25 +126,7 @@ dataset = StreamingLeRobotDataset("yaak-ai/L2D-v3")
 bucket_dataset = StreamingLeRobotDataset("my-org/my-bucket", repo_type="bucket", subfolder="dataset-a")
 ```
 
-From the CLI, select a bucket with `--dataset.repo_id=my-org/my-bucket --dataset.repo_type=bucket` or
-`--dataset.root=hf://buckets/my-org/my-bucket`. If the dataset lives in a subfolder of the bucket,
-add `--dataset.subfolder=dataset-a`.
-
-See [Training Dataset Streaming](./training_dataset_streaming) for how workers and shards map to
-streaming concurrency, the MP4 sidecar index, memory settings, resume and troubleshooting.
-
-<div style="display:flex; justify-content:center; gap:12px; flex-wrap:wrap;">
-  <figure style="margin:0; text-align:center;">
-    <img
-      src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobotdataset-v3/streaming-lerobot.png"
-      alt="StreamingLeRobotDataset"
-      width="520"
-    />
-    <figcaption style="font-size:0.9em; color:#666;">
-      Stream directly from the Hub for on‑the‑fly training.
-    </figcaption>
-  </figure>
-</div>
+To stream with `lerobot-train`, and for memory settings and troubleshooting, see [Train with dataset streaming](./training_dataset_streaming).
 
 ## Load a dataset from a repository subfolder
 
@@ -233,306 +167,41 @@ lerobot-train \
   --policy.push_to_hub=false
 ```
 
-## Image transforms
+## Augment images
 
-Image transforms are data augmentations applied to camera frames during training to improve model robustness and generalization. LeRobot supports various transforms including brightness, contrast, saturation, hue, and sharpness adjustments.
-
-### Using transforms during dataset creation/recording
-
-Currently, transforms are applied during **training time only**, not during recording. When you create or record a dataset, the raw images are stored without transforms. This allows you to experiment with different augmentations later without re-recording data.
-
-### Adding transforms to existing datasets (API)
-
-Use the `image_transforms` parameter when loading a dataset for training:
+To change the images randomly during training, pass `image_transforms`:
 
 ```python
 from lerobot.datasets import LeRobotDataset
-from lerobot.transforms import ImageTransforms, ImageTransformsConfig, ImageTransformConfig
-
-# Option 1: Use default transform configuration (disabled by default)
-transforms_config = ImageTransformsConfig(
-    enable=True,  # Enable transforms
-    max_num_transforms=3,  # Apply up to 3 transforms per frame
-    random_order=False,  # Apply in standard order
-)
-transforms = ImageTransforms(transforms_config)
+from lerobot.transforms import ImageTransforms, ImageTransformsConfig
 
 dataset = LeRobotDataset(
-    repo_id="your-username/your-dataset",
-    image_transforms=transforms
-)
-
-# Option 2: Create custom transform configuration
-custom_transforms_config = ImageTransformsConfig(
-    enable=True,
-    max_num_transforms=2,
-    random_order=True,
-    tfs={
-        "brightness": ImageTransformConfig(
-            weight=1.0,
-            type="ColorJitter",
-            kwargs={"brightness": (0.7, 1.3)}  # Adjust brightness range
-        ),
-        "contrast": ImageTransformConfig(
-            weight=2.0,  # Higher weight = more likely to be selected
-            type="ColorJitter",
-            kwargs={"contrast": (0.8, 1.2)}
-        ),
-        "sharpness": ImageTransformConfig(
-            weight=0.5,  # Lower weight = less likely to be selected
-            type="SharpnessJitter",
-            kwargs={"sharpness": (0.3, 2.0)}
-        ),
-    }
-)
-
-dataset = LeRobotDataset(
-    repo_id="your-username/your-dataset",
-    image_transforms=ImageTransforms(custom_transforms_config)
-)
-
-# Option 3: Use pure torchvision transforms
-from torchvision.transforms import v2
-
-torchvision_transforms = v2.Compose([
-    v2.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1),
-    v2.GaussianBlur(kernel_size=3, sigma=(0.1, 2.0)),
-])
-
-dataset = LeRobotDataset(
-    repo_id="your-username/your-dataset",
-    image_transforms=torchvision_transforms
+    "lerobot/pusht",
+    image_transforms=ImageTransforms(ImageTransformsConfig(enable=True)),
 )
 ```
 
-### Available transform types
-
-The `type` of a transform can be any class from `torchvision.transforms.v2`, for example:
-
-- **`ColorJitter`**: Adjusts brightness, contrast, saturation, and hue
-- **`SharpnessJitter`**: Randomly adjusts image sharpness
-- **`RandomAffine`**, **`RandomRotation`**: Geometric jitter
-- **`GaussianNoise`**, **`MotionBlur`**, **`JPEGCompression`**, **`GaussianPatchBrightness`**, **`RandomShadow`**, **`CoarseDropout`**, **`GammaCorrection`**, **`PlanckianJitter`**: Camera and lighting effects seen on real robots
-- **`Identity`**: No transformation (useful for testing)
-
-Any other `torchvision.transforms.v2` class can be named as a `type` too (for example `RandomResizedCrop` or `GaussianBlur`); it is applied one sample at a time. You can also pass a torchvision transform directly to the `image_transforms` parameter.
-
-Every transform is now batched, and the same batched transforms run on both backends. The per-sample classes (`SharpnessJitter`, `GaussianNoise`, `MotionBlur`, `GaussianPatchBrightness`, `RandomShadow`, `CoarseDropout`, `GammaCorrection`, `PlanckianJitter`, `RandomSubsetApply`) and `make_transform_from_config` remain importable as deprecated front ends over their `Batched*` replacements and warn on use; they will be removed in a future release. `ImageTransforms` is a plain `torch.nn.Module` taking a `(C, H, W)` or `(T, C, H, W)` tensor. Configurations naming a transform by `type` are unaffected.
-
-<Tip warning={true}>
-
-**Behaviour change for existing recipes.** Training reads frames as `uint8`, and the LeRobot transforms other than `ColorJitter`, `RandomAffine` and `RandomRotation` used to return non-float input unchanged. Recipes enabling `GaussianNoise`, `MotionBlur`, `GaussianPatchBrightness`, `RandomShadow`, `CoarseDropout`, `GammaCorrection` or `PlanckianJitter` were therefore training without them. They now apply on both backends, so such a recipe trains differently than it did before: it gets the augmentation it asked for. Transforms that were already applying are unchanged apart from rounding, since the batched path computes in float and rounds once at the end rather than after every transform.
-
-</Tip>
-
-### Configuration options
-
-- **`enable`**: Enable/disable transforms (default: `False`)
-- **`max_num_transforms`**: Maximum number of transforms applied per frame (default: `3`)
-- **`random_order`**: Apply transforms in random order vs. standard order (default: `False`)
-- **`weight`**: Sampling probability for each transform (higher = more likely, if sum of weights is not 1, they will be normalized)
-- **`kwargs`**: Transform-specific parameters (e.g., brightness range)
-- **`backend`**: Where the transforms run during training, `"dataloader"` (default) or `"gpu"`; see below
-- **`gpu_compile`**: On the `"gpu"` backend, `torch.compile` the batched transforms (default: `True`)
-- **`gpu_chunk_size`**: On the `"gpu"` backend, augment this many samples at a time to bound transient memory (default: `32`)
-
-### Running transforms on the GPU
-
-By default the transforms run per sample in the DataLoader workers. With several cameras that is often the most expensive thing the workers do, and the GPU ends up waiting for data. Set `backend=gpu` to have the workers decode only and apply the same transforms to each batch on the policy device:
-
-```bash
-lerobot-train \
-  --dataset.repo_id=your-username/your-dataset \
-  --dataset.image_transforms.enable=true \
-  --dataset.image_transforms.backend=gpu \
-  --policy.type=act \
-  --policy.device=cuda
-```
-
-The randomization is unchanged: each sample draws its own transforms and parameters, and the frames of one camera's history share them. Augmentation is applied to training batches only, before the policy preprocessor; eval batches, rollouts and saved checkpoints are untouched.
-
-Things to know:
-
-- Requires an accelerator; `--policy.device=cpu` is refused. A dataset built by hand with its own `image_transforms` callable is refused too, since those run in the workers.
-- Supports every transform type the dataloader backend does. Types without a batched implementation (`JPEGCompression`, and torchvision classes other than `ColorJitter`, `RandomAffine`, `RandomRotation` and `Identity`) are applied one sample at a time inside the batch, so they do not get the speed-up; `JPEGCompression` also round-trips through the CPU. A transform that changes the frame size is refused on a batch of more than one sample.
-- Reproducible from `--seed`, with each process seeded differently. Augmentation does not consume the policy's random stream, and `gpu_compile` and `gpu_chunk_size` do not change what is applied.
-- Both backends run the same batched transforms in float and round once at the end, so a sample augmented on one equals the same sample augmented on the other given the same parameters.
-- `gpu_compile` costs 15-30 s once per image shape. Peak memory is about two float copies of the batch images plus a few copies of one chunk; lower `gpu_chunk_size` if memory is tight. `random_order=true` multiplies the transform time by `max_num_transforms`.
+To choose the transforms, run them on the GPU, or use them with `lerobot-train`, see [Augment images during training](./image_transforms).
 
 ## Migrate `v2.1` → `v3.0`
 
-A converter aggregates per‑episode files into larger shards and writes episode offsets/metadata. Convert your dataset using the instructions below.
+LeRobot can't load datasets in version 2.1. Convert them first, which groups the episodes into fewer, larger files and updates the metadata:
 
 ```bash
-# Convert an existing v2.1 dataset hosted on the Hub:
-python -m lerobot.scripts.convert_dataset_v21_to_v30 --repo-id=<HF_USER/DATASET_ID>
+python -m lerobot.scripts.convert_dataset_v21_to_v30 \
+  --repo-id=HF_USER/DATASET_ID \
+  --push-to-hub=false
 ```
 
-**What it does**
+This downloads the dataset, converts it, and saves the result in `~/.cache/huggingface/lerobot/HF_USER/DATASET_ID`. The original files are kept next to it, in `DATASET_ID_old`. Use this command for datasets you don't own.
 
-- Aggregates parquet files: `episode_000000.parquet`, `episode_000001.parquet`, … → **`file-000.parquet`**, …
-- Aggregates mp4 files: `episode_000000.mp4`, `episode_000001.mp4`, … → **`file-000.mp4`**, …
-- Updates `meta/episodes/*` (chunked Parquet) with per‑episode lengths, tasks, and byte/frame offsets.
+> [!WARNING]
+> Without `--push-to-hub=false`, the script also **replaces the dataset on the Hub**: it deletes the v2.1 data, metadata and video files from the repository, then uploads the converted ones. Convert without pushing first, and check the result.
 
-## Common Issues
+To convert a dataset that is already on your computer, add `--root=/path/to/dataset`, the folder that contains `meta/`, `data/` and `videos/`.
 
-### Always call `finalize()` before pushing
-
-When creating or recording datasets, you **must** call `dataset.finalize()` to properly close parquet writers. See the [PR #1903](https://github.com/huggingface/lerobot/pull/1903) for more details.
-
-```python
-from lerobot.datasets import LeRobotDataset
-
-# Create dataset and record episodes
-dataset = LeRobotDataset.create(...)
-
-for episode in range(num_episodes):
-    # Record frames
-    for frame in episode_data:
-        dataset.add_frame(frame)
-    dataset.save_episode()
-
-# Call finalize() when done recording and before push_to_hub()
-dataset.finalize()  # Closes parquet writers, writes metadata footers
-dataset.push_to_hub()
-```
-
-**Why is this necessary?**
-
-Dataset v3.0 uses incremental parquet writing with buffered metadata for efficiency. The `finalize()` method:
-
-- Flushes any buffered episode metadata to disk
-- Closes parquet writers to write footer metadata, otherwise the parquet files will be corrupt
-- Ensures the dataset is valid for loading
-
-Without calling `finalize()`, your parquet files will be incomplete and the dataset won't load properly.
+The script only converts version 2.1. It doesn't accept older versions.
 
 ## Other formats and implementations
 
-### LanceDB dataset backend
-
-A `v3` dataset can also be stored as [LanceDB](https://lancedb.com) tables. LanceDB is a multimodal data lakehouse built on the Lance format for AI access patterns: fast random access to any row and its video bytes, and scalar, vector and full-text indexes on the same tables, so EDA, mining, curation and training run directly from object storage. The layout keeps `meta/` unchanged and adds a `frames` table for the tabular data and a `videos` table holding the MP4s as blobs. `"storage_format": "lance"` in `meta/info.json` selects the reader; the `LeRobotDataset` API, the items and the training pipeline are unchanged.
-
-- **Train straight from the Hub or HF Storage Buckets with the GPUs fed.** Random frames are read in place, only the bytes each batch needs, so every batch is a global shuffle and nothing is downloaded first.
-- **Convert at about the cost of a file copy.** Videos are not re-encoded, so items are bit-identical to the source. DROID converts in 34 minutes.
-- **Zero-copy feature engineering.** Add columns such as scores, embeddings or corrected labels to the tables the trainer reads, without rewriting the videos or copying the dataset, then filter and search on them with the indexes. The reader ignores columns it does not know.
-
-For how this works, benchmarks and examples, see the [LanceDB LeRobot guide](https://docs.lancedb.com/training/lerobot).
-
-Camera features must be video-backed. Datasets that store camera frames as images are not supported by the reader and need to be re-encoded as video before conversion.
-
-RGB video decodes with TorchCodec when it can load FFmpeg, and with PyAV, whose wheels bundle FFmpeg, when it cannot. Pass `video_backend="pyav"` to `LeRobotDataset` to force PyAV.
-
-Reading Lance datasets needs the `lancedb` extra (`pip install "lerobot[lancedb]"`). The format is read-only: record and edit datasets in the default format, then convert them with the [`lerobot-lancedb`](https://pypi.org/project/lerobot-lancedb/) package:
-
-```bash
-pip install "lerobot-lancedb"
-lerobot-lance-convert --repo-id lerobot/pusht --out ./pusht-lance  # or --root <local dataset dir>
-```
-
-Loading uses the same class:
-
-```python
-from lerobot.datasets import LeRobotDataset
-
-# Hub dataset repo
-dataset = LeRobotDataset("lance-format/pusht-lance")
-
-# HF Storage Bucket, read in place
-dataset = LeRobotDataset("my-org/pusht-lance", repo_type="bucket")
-
-# the same bucket as a root URI (other object store URIs work the same way)
-dataset = LeRobotDataset("lerobot/pusht", root="hf://buckets/my-org/pusht-lance")
-```
-
-The HF Storage Bucket options work in `lerobot-train`:
-
-```bash
-lerobot-train \
-  --dataset.repo_id=my-org/pusht-lance \
-  --dataset.repo_type=bucket \
-  --policy.type=act
-```
-
-Visualization works with both viewers. `lerobot-dataset-viz --repo-id lance-format/pusht-lance --episode-index 0` opens an episode in Rerun as usual, and `--display-mode foxglove` serves it to [Foxglove](https://foxglove.dev) over WebSocket. Either way only the frames on screen are fetched, with no MCAP export or download.
-
-### Bring your own storage backend
-
-`LeRobotDataset` stays the one public class no matter where the data actually lives. Which
-reader serves it is decided by the `storage_format` field in `meta/info.json`: `"lerobot"`
-(the default parquet/mp4 layout), `"lance"`, or a format contributed by an installed package.
-
-A backend is a module exposing two names:
-
-- `DATASET_READER` — a class implementing
-  [`BaseDatasetReader`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/datasets/dataset_reader.py),
-  constructed with the keyword arguments `meta`, `root`, `episodes`, `delta_timestamps`,
-  `image_transforms`, `tolerance_s`, `revision`, `return_uint8`, `depth_output_unit` and `token`.
-  It must also accept `video_decoder_cache_size` when the caller sets it, and `storage_options`
-  when the caller supplies a nonempty dictionary of connection settings (such as credentials or
-  an endpoint).
-  It must be picklable, so `DataLoader` workers can reopen their own connections.
-- `localize_root(repo_id, root, revision, token=..., force_cache_sync=..., storage_options=...)` — materializes
-  `meta/` locally for an object-store root and returns the directory holding it. Raise
-  `FileNotFoundError` if the root is not yours, or `ImportError` if your optional dependencies
-  are missing. The other formats are then tried. Any other error does not stop the probe either,
-  but if no format recognizes the root, the first such error is raised with the attempts noted on
-  it. Like the reader, this hook receives
-  `storage_options` only when nonempty, so give it a default of `None`.
-
-#### Package your backend
-
-Publish an installable `lerobot_dataset_*` package, following LeRobot's other plugin
-conventions. Its distribution name in `pyproject.toml` and its importable top-level package
-must match and start with the literal `lerobot_dataset_` prefix (including underscores):
-
-```toml
-[project]
-name = "lerobot_dataset_my_format"
-version = "0.1.0"
-dependencies = ["lerobot[dataset]"]
-```
-
-Register from the package's `__init__.py` using the existing string-based API:
-
-```python
-# lerobot_dataset_my_format/__init__.py
-from lerobot.datasets.storage import register_dataset_reader
-
-register_dataset_reader("my_format", "lerobot_dataset_my_format.reader")
-```
-
-Keep this initializer a thin registration shim. Put `DATASET_READER`, `localize_root`, and
-heavy SDK imports in `reader.py`. Discovery imports every `lerobot_dataset_*` initializer,
-so only register formats here. Avoid heavy imports and do not open datasets.
-
-Once the package is installed, callers need no plugin import and no additional configuration:
-
-```python
-from lerobot.datasets import LeRobotDataset
-
-# meta/info.json declares "storage_format": "my_format"
-dataset = LeRobotDataset("me/my-dataset", root="s3://bucket/my-dataset")
-```
-
-Discovery runs once, before the first reader lookup or remote metadata probe. For remote
-roots, each backend tried receives the caller's token and any nonempty `storage_options`.
-Only install plugins you trust with those credentials.
-
-#### Conflicts
-
-Pick a format name specific to your project. The built-in `lerobot` and `lance` formats cannot be claimed.
-If two installed packages register the same format with different modules, neither is used, and opening a
-dataset in that format raises an error naming both.
-
-```
-storage_format 'my_format' is claimed by more than one reader module, so which reader serves it is ambiguous:
-  lerobot_dataset_acme 1.2.0 -> lerobot_dataset_acme.reader
-  lerobot_dataset_robolake 0.4.1 -> lerobot_dataset_robolake.reader
-Uninstall all but one, or choose explicitly before opening the dataset:
-  from lerobot.datasets.storage import register_dataset_reader
-  register_dataset_reader("my_format", "<module>")
-```
-
-Other formats keep loading. To choose a reader explicitly, call `register_dataset_reader` from
-your application before opening the dataset. This resolves the conflict even if discovery has already run.
+`LeRobotDataset` can also read datasets stored as LanceDB tables, or in your own format through a plugin. See [Store datasets in other formats](./dataset_storage_backends).

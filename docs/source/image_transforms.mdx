@@ -1,0 +1,105 @@
+# Augment images during training
+
+Image augmentation randomly changes the camera images during training: brighter, darker, sharper, with different colors, or slightly moved. The policy sees more variety than you recorded, so it's less sensitive to small changes such as the lighting.
+
+It only happens during training. Your dataset isn't changed, so you can try different settings without recording again.
+
+Looking for normalization? LeRobot does it for you, in training and when running the policy. See [How data flows between robot, dataset and policy](./introduction_processors).
+
+> [!TIP]
+> Augmentation doesn't replace good data. If your policy fails, start with [7. Make it work better](./improve_policy).
+
+## Turn it on
+
+Add `--dataset.image_transforms.enable=true` to your training command:
+
+```bash
+lerobot-train \
+  --dataset.repo_id=${HF_USER}/my_first_dataset \
+  --dataset.image_transforms.enable=true \
+  --policy.type=act \
+  --policy.repo_id=${HF_USER}/my_first_policy_v2 \
+  --output_dir=outputs/train/my_first_policy_v2
+```
+
+By default, LeRobot picks 3 of these 6 transforms at random for each training sample:
+
+| Transform    | What it changes                                  | Default range    |
+| ------------ | ------------------------------------------------ | ---------------- |
+| `brightness` | Darker or brighter                               | 0.8 to 1.2 times |
+| `contrast`   | Less or more contrast                            | 0.8 to 1.2 times |
+| `saturation` | Duller or stronger colors                        | 0.5 to 1.5 times |
+| `hue`        | Shifts the colors                                | -0.05 to 0.05    |
+| `sharpness`  | Blurrier or sharper                              | 0.5 to 1.5 times |
+| `affine`     | Rotates the image up to 5° and moves it up to 5% | -5° to 5°, 5%    |
+
+> [!WARNING]
+> If your task depends on colors, such as sorting red and orange cubes, keep the `hue` range small or leave `hue` out.
+
+## Preview the result
+
+See what the transforms do to your own images before you train:
+
+```bash
+lerobot-imgtransform-viz \
+  --repo_id=${HF_USER}/my_first_dataset \
+  --episodes='[0]' \
+  --image_transforms.enable=true
+```
+
+It saves example images of the first frame of the first camera in `outputs/image_transforms/`: the original, each transform at its weakest and strongest, and several transforms combined. If you can't recognize the object in them, neither can the policy: use smaller ranges. This command needs the `dataset_viz` extra: see [Install LeRobot](./installation).
+
+## Choose your own transforms
+
+List the transforms you want in `tfs`. Your list **replaces** the default one. Add this to your training command:
+
+```bash
+--dataset.image_transforms.enable=true \
+--dataset.image_transforms.max_num_transforms=2 \
+--dataset.image_transforms.tfs='{
+  "brightness": {"type": "ColorJitter", "kwargs": {"brightness": [0.6, 1.4]}},
+  "contrast": {"type": "ColorJitter", "kwargs": {"contrast": [0.7, 1.3]}},
+  "blur": {"type": "MotionBlur", "weight": 0.5}
+}'
+```
+
+- **`type`** is the transform: any class from [`torchvision.transforms.v2`](https://docs.pytorch.org/vision/stable/transforms.html), or one of LeRobot's own: `SharpnessJitter`, `GaussianNoise`, `MotionBlur`, `JPEGCompression`, `GaussianPatchBrightness`, `RandomShadow`, `CoarseDropout`, `GammaCorrection`, `PlanckianJitter`.
+- **`kwargs`** are its settings, such as the range to pick from.
+- **`weight`** is how likely it is to be picked, compared with the others (default: `1.0`).
+
+`max_num_transforms` is how many transforms are applied to each sample (default: `3`). They're applied in the order of the list, unless you set `random_order=true`.
+
+## Make it faster with the GPU
+
+By default, the CPU transforms the images while it loads the data. With several cameras, this can slow training down. To use the GPU instead, add:
+
+```bash
+--dataset.image_transforms.backend=gpu
+```
+
+- The first batches are slower: compiling the transforms takes 15 to 30 seconds per image size. Turn it off with `gpu_compile=false`.
+- If you run out of GPU memory, lower `gpu_chunk_size` (default: `32`).
+- `JPEGCompression` and most torchvision transforms work, but don't get faster. `ColorJitter`, `RandomAffine` and `RandomRotation` do, like LeRobot's other transforms.
+- Transforms that change the image size aren't supported with batches of more than one sample.
+
+## Use it in Python
+
+```python
+from lerobot.datasets import LeRobotDataset
+from lerobot.transforms import ImageTransformConfig, ImageTransforms, ImageTransformsConfig
+
+config = ImageTransformsConfig(
+    enable=True,
+    max_num_transforms=2,
+    tfs={
+        "brightness": ImageTransformConfig(type="ColorJitter", kwargs={"brightness": (0.6, 1.4)}),
+        "contrast": ImageTransformConfig(type="ColorJitter", kwargs={"contrast": (0.7, 1.3)}),
+    },
+)
+dataset = LeRobotDataset("lerobot/pusht", image_transforms=ImageTransforms(config))
+```
+
+You can also pass a torchvision transform directly as `image_transforms`.
+
+> [!NOTE]
+> **Training again with an older command?** `GaussianNoise`, `MotionBlur`, `GaussianPatchBrightness`, `RandomShadow`, `CoarseDropout`, `GammaCorrection` and `PlanckianJitter` used to be skipped silently during training. They're now applied, so results can differ.

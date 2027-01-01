@@ -65,7 +65,7 @@ Jobs are billed per second of use: `hf jobs hardware` lists the GPUs and their p
 
 ## Step 4: Watch training
 
-Every 200 steps, the training log prints a line with the current `step` and `loss`. The **loss** measures how far the policy's actions are from yours: it should drop quickly at first, then flatten out.
+Every 200 steps, the training log prints a line with the current `step` and `loss`. The **loss** measures how far the policy's actions are from yours: it should drop quickly at first, then flatten out. To also measure it on episodes the policy never trains on, see "Check for overfitting" under "Go further" below.
 
 LeRobot also draws the training curves with [Trackio](https://huggingface.co/docs/trackio), in a private Space on your Hugging Face account. To watch them in your browser, open the link the training log prints after `Track this run`, or go to `https://huggingface.co/spaces/YOUR_HF_USERNAME/lerobot-trackio`.
 
@@ -135,6 +135,14 @@ lerobot-train \
 ```
 
 If the run uploaded its checkpoints to the Hub (with `--save_checkpoint_to_hub=true`), resume straight from there with `--config_path=${HF_USER}/my_first_policy --resume=true`. Adding `--job.target=a10g-small` to either command resumes on Hugging Face Jobs.
+
+**Check for overfitting** by keeping 10% of the episodes out of training and measuring the loss on them every 1,000 steps:
+
+```bash
+--dataset.eval_split=0.1 --eval_steps=1000
+```
+
+If `eval_loss` rises while the training loss keeps dropping, the policy may be overfitting. It's only a hint: check how the policy does on the robot in [step 6](./run_policy).
 
 **Upload a checkpoint yourself**, for example if you stopped training early, or to keep an intermediate one:
 

@@ -1,64 +1,26 @@
-# Porting Large Datasets to LeRobot Dataset v3.0
+# Port a large dataset to LeRobot: the DROID example
 
-This tutorial explains how to port large-scale robotic datasets to the LeRobot Dataset v3.0 format. We'll use the **DROID 1.0.1** dataset as our primary example, which demonstrates handling multi-terabyte datasets with thousands of shards across SLURM clusters.
+These scripts convert [DROID 1.0.1](https://droid-dataset.github.io/droid/the-droid-dataset) (1.7 TB, RLDS format) to a LeRobot dataset, on one computer or on a SLURM cluster. Use them as a starting point for other very large datasets.
 
-## File Organization: v2.1 vs v3.0
+For a smaller dataset, you don't need these scripts: see [Create a dataset in Python](https://huggingface.co/docs/lerobot/main/en/lerobot-dataset-v3#create-a-dataset-in-python).
 
-Dataset v3.0 fundamentally changes how data is organized and stored:
+Run every command from the root of the LeRobot repository.
 
-**v2.1 Structure (Episode-based)**:
+| Script                                                     | What it does                                 |
+| ---------------------------------------------------------- | -------------------------------------------- |
+| [`port_droid.py`](./port_droid.py)                         | Converts DROID, or one shard of it           |
+| [`slurm_port_shards.py`](./slurm_port_shards.py)           | Converts all the shards in parallel on SLURM |
+| [`slurm_aggregate_shards.py`](./slurm_aggregate_shards.py) | Merges the converted shards into one dataset |
+| [`slurm_upload.py`](./slurm_upload.py)                     | Uploads the dataset to the Hub               |
+| [`display_error_files.py`](./display_error_files.py)       | Lists the workers that have not finished     |
 
-```
-dataset/
-├── data/chunk-000/episode_000000.parquet
-├── data/chunk-000/episode_000001.parquet
-├── videos/chunk-000/camera/episode_000000.mp4
-└── meta/episodes.jsonl
-```
+## Before you start
 
-**v3.0 Structure (File-based)**:
+- Install LeRobot: see the [installation guide](https://huggingface.co/docs/lerobot/main/en/installation).
+- Check your disk space: the raw dataset needs about 2 TB.
+- For the full dataset, get access to a SLURM cluster. One computer needs more than 7 days.
 
-```
-dataset/
-├── data/chunk-000/file-000.parquet        # Multiple episodes per file
-├── videos/camera/chunk-000/file-000.mp4   # Consolidated video chunks
-└── meta/episodes/chunk-000/file-000.parquet  # Structured metadata
-```
-
-This transition from individual episode files to file-based chunks dramatically improves performance and reduces storage overhead.
-
-## What's New in Dataset v3.0
-
-Dataset v3.0 introduces significant improvements for handling large datasets:
-
-### 🏗️ **Enhanced File Organization**
-
-- **File-based structure**: Episodes are now grouped into chunked files rather than individual episode files
-- **Configurable file sizes**: for data and video files
-- **Improved storage efficiency**: Better compression and reduced overhead
-
-### 📊 **Modern Metadata Management**
-
-- **Parquet-based metadata**: Replaced JSON Lines with efficient parquet format
-- **Structured episode access**: Direct pandas DataFrame access via `dataset.meta.episodes`
-- **Per-episode statistics**: Enhanced statistics tracking at episode level
-
-### 🚀 **Performance Enhancements**
-
-- **Memory-mapped access**: Improved RAM usage through PyArrow memory mapping
-- **Faster loading**: Significantly reduced dataset initialization time
-- **Better scalability**: Designed for datasets with millions of episodes
-
-## Prerequisites
-
-Before porting large datasets, ensure you have:
-
-- **LeRobot installed** with v3.0 support. Follow our [Installation Guide](./installation).
-- **Sufficient storage**: Raw datasets can be very large (e.g., DROID requires 2TB)
-- **Cluster access** (recommended for large datasets): SLURM or similar job scheduler
-- **Dataset-specific dependencies**: For DROID, you'll need TensorFlow Dataset utilities
-
-## Understanding the DROID Dataset
+## The DROID dataset
 
 [DROID 1.0.1](https://droid-dataset.github.io/droid/the-droid-dataset) is an excellent example of a large-scale robotic dataset:
 
@@ -270,52 +232,3 @@ python examples/port_datasets/slurm_upload.py \
 
 > [!NOTE]
 > Upload uses fewer workers (50) since it's network-bound rather than compute-bound.
-
-## Dataset v3.0 File Structure
-
-Your completed dataset will have this modern structure:
-
-```
-dataset/
-├── meta/
-│   ├── episodes/
-│   │   └── chunk-000/
-│   │       └── file-000.parquet    # Episode metadata
-│   ├── tasks.parquet               # Task definitions
-│   ├── stats.json                  # Aggregated statistics
-│   └── info.json                   # Dataset information
-├── data/
-│   └── chunk-000/
-│       └── file-000.parquet        # Consolidated episode data
-└── videos/
-    └── camera_key/
-        └── chunk-000/
-            └── file-000.mp4        # Consolidated video files
-```
-
-This replaces the old episode-per-file structure with efficient, optimally-sized chunks.
-
-## Migrating from Dataset v2.1
-
-If you have existing datasets in v2.1 format, use the migration tool:
-
-```bash
-python src/lerobot/scripts/convert_dataset_v21_to_v30.py \
-    --repo-id your_id/existing_dataset
-```
-
-This automatically:
-
-- Converts file structure to v3.0 format
-- Migrates metadata from JSON Lines to parquet
-- Aggregates statistics and creates per-episode stats
-- Updates version information
-
-## Performance Benefits
-
-Dataset v3.0 provides significant improvements for large datasets:
-
-- **Faster loading**: 3-5x reduction in initialization time
-- **Memory efficiency**: Better RAM usage through memory mapping
-- **Scalable processing**: Handles millions of episodes efficiently
-- **Storage optimization**: Reduced file count and improved compression

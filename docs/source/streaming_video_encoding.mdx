@@ -1,5 +1,11 @@
 # Streaming Video Encoding Guide
 
+> [!WARNING]
+> Two options have "streaming" in their name, and they are independent:
+>
+> - `--dataset.streaming` is for **training**: it reads a dataset without downloading it first. See [Train with dataset streaming](./training_dataset_streaming).
+> - `--dataset.streaming_encoding` is for **recording**: it encodes the camera videos while you record. See [Encode video while recording](./streaming_video_encoding).
+
 ## 1. Overview
 
 Streaming video encoding eliminates the traditional PNG round-trip during video dataset recording. Instead of:

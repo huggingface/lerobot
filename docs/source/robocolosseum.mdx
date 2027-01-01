@@ -222,23 +222,22 @@ If your policy does not yet support the target embodiment, first adapt it on pub
 
 | Target embodiment | Public bootstrap data                                                                                            |
 | ----------------- | ---------------------------------------------------------------------------------------------------------------- |
-| SO-100 / SO-101   | [`allenai/MolmoAct2-SO100_101-Dataset`](https://huggingface.co/datasets/allenai/MolmoAct2-SO100_101-Dataset)     |
-| Franka (DROID)    | [DROID](https://droid-dataset.github.io/)                                                                        |
+| SO-100 / SO-101   | [`lerobot/community_dataset_v3`](https://huggingface.co/datasets/lerobot/community_dataset_v3)                   |
+| Franka (DROID)    | [`lerobot/droid_1.0.1`](https://huggingface.co/datasets/lerobot/droid_1.0.1)                                     |
 | Bimanual YAM      | [`allenai/MolmoAct2-BimanualYAM-Dataset`](https://huggingface.co/datasets/allenai/MolmoAct2-BimanualYAM-Dataset) |
 
-`allenai/MolmoAct2-SO100_101-Dataset` lists the SO-100 and SO-101 LeRobot datasets used to train MolmoAct2, with per-episode language annotations. Download the list of source repositories with:
+`lerobot/community_dataset_v3` gathers LeRobot datasets recorded by the community, mostly on SO-100 and SO-101, one per `<contributor>/<dataset>` folder. Download only the ones you need, one `--include` per dataset:
 
 ```bash
-hf download allenai/MolmoAct2-SO100_101-Dataset repo_list.json \
+hf download lerobot/community_dataset_v3 \
   --repo-type dataset \
-  --local-dir ./data/molmoact2_so100_101
+  --include "<contributor>/<dataset>/*" \
+  --local-dir ./data/community_dataset_v3
 ```
 
-Each entry in `repo_list.json` is a Hub dataset ID prefixed with `lerobot:` (for example `lerobot:<user>/<dataset>`). Select compatible SO-100 / SO-101 datasets from the list and train on those. Many of them use the LeRobot `v2.1` format: convert them to `v3.0` before loading (see [Using LeRobotDataset](./lerobot-dataset-v3)).
+`lerobot/droid_1.0.1` is DROID converted to the LeRobot format. It is large: add `--dataset.streaming=true` to train on it without downloading it (see [Train with dataset streaming](./training_dataset_streaming)).
 
-DROID is released in the RLDS format. Convert it to a LeRobot dataset by following the DROID example in [Porting Large Datasets](./porting_datasets_v3), then train on the converted dataset with `lerobot-train`.
-
-The Bimanual YAM dataset works with `lerobot-train` directly:
+The DROID and Bimanual YAM datasets work with `lerobot-train` directly:
 
 ```bash
 lerobot-train \
