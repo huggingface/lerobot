@@ -23,7 +23,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, PropertyMock
 
 import pytest
 import torch
@@ -36,6 +36,7 @@ from lerobot.inference import SyncInferenceEngine, sync  # noqa: E402
 from lerobot.processor import make_default_processors, transition_to_prediction  # noqa: E402
 from lerobot.rollout import BaseStrategyConfig, status  # noqa: E402
 from lerobot.rollout.strategies import BaseStrategy  # noqa: E402
+from lerobot.scripts import lerobot_rollout  # noqa: E402
 from lerobot.utils.cycle_timer import CycleTimer  # noqa: E402
 from tests.interactive_helpers import _FakeEngine, _loop_ctx  # noqa: E402
 
@@ -972,8 +973,6 @@ def _info_messages(caplog):
 
 
 def test_handle_warmup_paces_then_flushes_and_exempts_the_reprimed_group(caplog, clock):
-    from lerobot.rollout import BaseStrategyConfig
-    from lerobot.rollout.strategies import BaseStrategy
     from lerobot.utils.action_interpolator import ActionInterpolator
 
     # Warm-up ticks are paced through the timer, and the flush resets the
@@ -1099,6 +1098,64 @@ def _make_loop_ctx(fps: float, multiplier: int, num_ticks: int, on_tick=None):
         data=SimpleNamespace(dataset=dataset, dataset_features=_LOOP_FEATURES, ordered_action_keys=["m.pos"]),
     )
     return ctx, dataset
+
+
+@pytest.mark.parametrize("failure", ["stop", "status", "interrupt"])
+def test_failed_shutdown_skips_motion_and_releases_both_devices(failure):
+    ctx, _ = _make_loop_ctx(fps=30, multiplier=1, num_ticks=1)
+    ctx.runtime.cfg.return_to_initial_position = True
+    ctx.hardware.initial_position = {"m.pos": 0.0}
+    wrapper = ctx.hardware.robot_wrapper
+    strategy = BaseStrategy(BaseStrategyConfig())
+    strategy._engine = ctx.policy.inference
+    strategy._engine.failed = False
+    wrapper.hardware_failure = None
+    error = KeyboardInterrupt() if failure == "interrupt" else OSError(failure)
+    if failure == "stop":
+        ctx.policy.inference.stop.side_effect = error
+    elif failure == "status":
+        type(wrapper.inner).is_connected = PropertyMock(side_effect=error)
+    else:
+        wrapper.get_observation.side_effect = error
+
+    with pytest.raises(type(error)) as exc_info:
+        strategy.teardown(ctx)
+
+    assert exc_info.value is error
+    wrapper.send_action.assert_not_called()
+    wrapper.inner.disconnect.assert_called_once_with()
+    ctx.hardware.teleop.disconnect.assert_called_once_with()
+
+
+@pytest.mark.parametrize("stage", ["setup", "run"])
+def test_rollout_reports_the_primary_error_and_failed_disconnect(monkeypatch, stage):
+    ctx, _ = _make_loop_ctx(fps=30, multiplier=1, num_ticks=1)
+    cfg = ctx.runtime.cfg
+    cfg.strategy = BaseStrategyConfig()
+    cfg.inference = SimpleNamespace(log_level="INFO")
+    cfg.robot = None
+    cfg.interactive = False
+    cfg.return_to_initial_position = True
+    ctx.hardware.initial_position = {"m.pos": 0.0}
+    strategy = BaseStrategy(cfg.strategy)
+    error = OSError("camera lost")
+    close_error = RuntimeError("robot disconnect failed")
+    wrapper = ctx.hardware.robot_wrapper
+    wrapper.inner.disconnect.side_effect = close_error
+    monkeypatch.setattr(lerobot_rollout, "init_logging", MagicMock())
+    monkeypatch.setattr(lerobot_rollout, "ProcessSignalHandler", MagicMock(return_value=ctx.runtime))
+    monkeypatch.setattr(lerobot_rollout, "create_strategy", lambda _: strategy)
+    monkeypatch.setattr(lerobot_rollout, "build_rollout_context", lambda *_: ctx)
+    monkeypatch.setattr(strategy, "setup", MagicMock())
+    monkeypatch.setattr(strategy, stage, MagicMock(side_effect=error))
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        lerobot_rollout.rollout.__wrapped__(cfg)
+
+    assert exc_info.value.exceptions == (error, close_error)
+    wrapper.send_action.assert_not_called()
+    wrapper.inner.disconnect.assert_called_once_with()
+    ctx.hardware.teleop.disconnect.assert_called_once_with()
 
 
 def _recorded_actions(dataset) -> list[float]:
@@ -1371,8 +1428,6 @@ def test_dagger_correction_frames_keep_the_cycle_cadence_and_are_tagged():
 
 
 def test_base_strategy_reports_the_run_summary_when_the_loop_ends(caplog):
-    from lerobot.rollout import BaseStrategyConfig
-    from lerobot.rollout.strategies import BaseStrategy
     from lerobot.utils.action_interpolator import ActionInterpolator
 
     ctx, _ = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=8)
@@ -1393,8 +1448,6 @@ def test_base_strategy_reports_the_run_summary_when_the_loop_ends(caplog):
 
 
 def test_base_strategy_reports_the_run_summary_even_when_the_loop_raises(caplog):
-    from lerobot.rollout import BaseStrategyConfig
-    from lerobot.rollout.strategies import BaseStrategy
     from lerobot.utils.action_interpolator import ActionInterpolator
 
     # The summary lives in a `finally` precisely so a dying camera, a duration
@@ -1416,8 +1469,6 @@ def test_base_strategy_reports_the_run_summary_even_when_the_loop_raises(caplog)
 
 
 def test_starved_engine_is_counted_through_the_real_dispatch_path(caplog):
-    from lerobot.rollout import BaseStrategyConfig
-    from lerobot.rollout.strategies import BaseStrategy
     from lerobot.utils.action_interpolator import ActionInterpolator
 
     # An async backend with an empty queue yields no action, so the tick commands

@@ -30,6 +30,7 @@ from lerobot.lerobot_types import EnvTransition, PolicyPrediction, RobotObservat
 from lerobot.processor import create_transition, transition_to_robot_action
 from lerobot.robots import start_episode
 from lerobot.teleoperators import Teleoperator
+from lerobot.utils.lifecycle import Cleanup
 from lerobot.utils.action_interpolator import ActionInterpolator
 from lerobot.utils.constants import OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
@@ -291,47 +292,33 @@ class RolloutStrategy(abc.ABC):
         if self._interpolator is not None:
             self._interpolator.reset()
         self._cached_obs_processed = None
-        try:
-            if self._engine is not None:
-                logger.info("Stopping inference engine...")
-                if self._engine.failed and wrapper.supports_hold and wrapper.hardware_failure is None:
-                    try:
-                        wrapper.hold()
-                    except Exception:
-                        logger.exception("Fault hold failed; skipping further shutdown movement")
-                self._engine.stop()
-        finally:
-            robot = wrapper.inner
+        robot = wrapper.inner
+        with Cleanup("the rollout hardware", ignore=()) as cleanup:
+            # Returning home requires exclusive control. A failed stop must skip motion,
+            # and neither a failed status read nor an interrupted move may skip disconnect.
             try:
-                if robot.is_connected:
+                if self._engine is not None:
                     try:
-                        if wrapper.hardware_failure is not None:
-                            logger.warning(
-                                "Skipping return-to-initial-position: robot I/O failed: %s",
-                                wrapper.hardware_failure,
-                            )
-                        elif not return_to_initial_position:
-                            logger.info("Skipping return-to-initial-position: disabled by config")
-                        elif not hw.initial_position:
-                            logger.info("Skipping return-to-initial-position: no initial position captured")
-                        else:
-                            logger.info("Returning robot to initial position before shutdown...")
-                            self.return_to_initial_position(hw)
+                        if self._engine.failed and wrapper.supports_hold and wrapper.hardware_failure is None:
+                            wrapper.hold()
+                    except Exception:
+                        logger.exception("Fault hold failed, skipping further shutdown movement")
                     finally:
-                        torque_setting = getattr(
-                            getattr(robot, "config", None), "disable_torque_on_disconnect", "unspecified"
-                        )
-                        logger.info(
-                            "Disconnecting robot: disable_torque_on_disconnect=%s; "
-                            "a prior hold command does not guarantee pose retention after disconnect",
-                            torque_setting,
-                        )
-                        robot.disconnect()
+                        self._engine.stop()
+                if wrapper.hardware_failure is not None:
+                    logger.warning(
+                        "Skipping return-to-initial-position: robot I/O failed: %s", wrapper.hardware_failure
+                    )
+                elif return_to_initial_position and hw.initial_position and robot.is_connected:
+                    logger.info("Returning robot to initial position before shutdown...")
+                    self.return_to_initial_position(hw)
+                logger.info("Disconnecting robot...")
             finally:
-                teleop = hw.teleop
-                if teleop is not None and teleop.is_connected:
-                    logger.info("Disconnecting teleoperator...")
-                    teleop.disconnect()
+                with cleanup.step("the robot"):
+                    robot.disconnect()
+                if hw.teleop is not None:
+                    with cleanup.step("the teleoperator"):
+                        hw.teleop.disconnect()
 
     @staticmethod
     def return_to_initial_position(hw: HardwareContext, duration_s: float = 3.0, fps: int = 50) -> bool:

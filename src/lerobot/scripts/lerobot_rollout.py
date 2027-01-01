@@ -224,6 +224,7 @@ from lerobot.teleoperators import (  # noqa: F401
     unitree_g1,
 )
 from lerobot.utils.import_utils import register_third_party_plugins
+from lerobot.utils.lifecycle import Cleanup
 from lerobot.utils.process import ProcessSignalHandler
 from lerobot.utils.utils import init_logging
 from lerobot.utils.visualization_utils import init_visualization, shutdown_visualization
@@ -254,34 +255,41 @@ def rollout(cfg: RolloutConfig):
         # propagate through the parent event.
         shutdown_event = LinkedEvent(shutdown_event)
 
+    strategy = create_strategy(cfg.strategy)
     logger.info("Building rollout context...")
     ctx = build_rollout_context(cfg, shutdown_event)
 
-    strategy = create_strategy(cfg.strategy)
-    logger.info("Rollout strategy: %s", cfg.strategy.type)
-    logger.info(
-        "Robot: %s | FPS: %.0f | Duration: %s",
-        cfg.robot.type if cfg.robot else "?",
-        cfg.fps,
-        f"{cfg.duration}s" if cfg.duration > 0 else "infinite",
-    )
-
     session: InteractiveSession | None = None
-    try:
-        strategy.setup(ctx)
-        if cfg.interactive:
-            logger.info("Rollout setup complete — starting interactive session (robot idle until /start)")
-            session = InteractiveSession(strategy, ctx)
-            session.run()
-        else:
-            logger.info("Rollout setup complete, starting rollout...")
-            strategy.run(ctx)
-    except KeyboardInterrupt:
-        logger.info("Interrupted by user")
-    finally:
-        strategy.teardown(ctx)
-        if cfg.display_data:
-            shutdown_visualization(cfg.display_mode)
+    with Cleanup("the rollout", ignore=()) as cleanup:
+        try:
+            logger.info("Rollout strategy: %s", cfg.strategy.type)
+            logger.info(
+                "Robot: %s | FPS: %.0f | Duration: %s",
+                cfg.robot.type if cfg.robot else "?",
+                cfg.fps,
+                f"{cfg.duration}s" if cfg.duration > 0 else "infinite",
+            )
+            strategy.setup(ctx)
+            if cfg.interactive:
+                logger.info("Rollout setup complete — starting interactive session (robot idle until /start)")
+                session = InteractiveSession(strategy, ctx)
+                session.run()
+            else:
+                logger.info("Rollout setup complete, starting rollout...")
+                strategy.run(ctx)
+        except KeyboardInterrupt:
+            ctx.hardware.initial_position = None
+            logger.info("Interrupted by user")
+        except BaseException:
+            # A failed rollout must not issue another motion command on exit.
+            ctx.hardware.initial_position = None
+            raise
+        finally:
+            with cleanup.step("strategy teardown"):
+                strategy.teardown(ctx)
+            if cfg.display_data:
+                with cleanup.step("visualization"):
+                    shutdown_visualization(cfg.display_mode)
 
     failure = session.controller if session is not None else ctx.policy.inference
     if failure.failed:
