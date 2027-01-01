@@ -37,7 +37,9 @@ class HoldUncommandedJointsProcessorStep(RobotActionProcessorStep):
         observation = self.transition.get(TransitionKey.OBSERVATION) or {}
         for name in self.joint_position_keys:
             if name not in action:
-                action[name] = self._targets.setdefault(name, observation[name])
+                if name not in self._targets:
+                    self._targets[name] = observation[name]
+                action[name] = self._targets[name]
         return action
 
     def reset(self) -> None:

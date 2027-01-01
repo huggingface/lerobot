@@ -84,6 +84,15 @@ def test_holding_latches_positions_until_reset():
     assert pipeline(({}, {"joint.pos": 30.0})) == {"joint.pos": 30.0}
 
 
+def test_holding_reuses_latched_target_when_observation_omits_key():
+    pipeline = make_pipeline(HoldUncommandedJointsProcessorStep(("joint.pos",)))
+    assert pipeline(({}, {"joint.pos": 10.0})) == {"joint.pos": 10.0}
+    assert pipeline(({}, {})) == {"joint.pos": 10.0}
+    pipeline.reset()
+    with pytest.raises(KeyError, match="joint.pos"):
+        pipeline(({}, {}))
+
+
 def test_features_and_serialization_preserve_arm_and_held_channels(tmp_path):
     pipeline = make_pipeline(
         KeyboardToBaseActionProcessorStep(
