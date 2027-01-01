@@ -699,6 +699,31 @@ class TestConcatenateVideoFiles:
         assert len(frames) == 10
         assert [frame.time for frame in frames] == pytest.approx([i / 30 for i in range(10)], abs=1e-3)
 
+    def test_staged_append_with_different_time_bases(self, tmp_path):
+        """Appending episodes one by one into the same file keeps frame order and timestamps."""
+
+        def decode(path):
+            with av.open(str(path)) as container:
+                return [(frame.time, frame.to_ndarray()) for frame in container.decode(video=0)]
+
+        clips = []
+        for i, (name, timescale) in enumerate(
+            [("clip_6frames", 15360), ("clip_4frames", 90000), ("clip_6frames", 30000)]
+        ):
+            clips.append(tmp_path / f"clip_{i}.mp4")
+            self._stream_copy_with_timescale(TEST_ARTIFACTS_DIR / f"{name}.mp4", clips[-1], timescale)
+        expected = [image for clip in clips for _, image in decode(clip)]
+
+        out = tmp_path / "out.mp4"
+        shutil.copy(clips[0], out)
+        for clip in clips[1:]:
+            concatenate_video_files([out, clip], out)
+
+        frames = decode(out)
+        assert [time for time, _ in frames] == pytest.approx([i / 30 for i in range(16)], abs=1e-3)
+        for (_, image), expected_image in zip(frames, expected, strict=True):
+            np.testing.assert_array_equal(image, expected_image)
+
     def test_remux_dir_removed_when_later_input_is_invalid(self, tmp_path, monkeypatch):
         created = self._record_mkdtemp(monkeypatch)
         retimed = tmp_path / "retimed.mp4"
