@@ -526,47 +526,8 @@ def _validate_masked_passthrough_stats(feature_stats: dict[str, Any], mask: list
         )
 
 
-def _feature_names_from_meta(dataset_meta: Any | None, feature_key: str) -> list[str] | None:
-    if dataset_meta is None:
-        return None
-
-    root = getattr(dataset_meta, "root", None)
-    candidate_roots = []
-    if root is not None:
-        repo_id = str(getattr(dataset_meta, "repo_id", "") or "").strip()
-        if repo_id:
-            candidate_roots.append(Path(root) / repo_id)
-        candidate_roots.append(Path(root))
-    for candidate_root in candidate_roots:
-        info_path = candidate_root / "meta" / "info.json"
-        if info_path.exists():
-            try:
-                with info_path.open("r", encoding="utf-8") as f:
-                    info = json.load(f)
-                names = _flatten_feature_names((info.get("features") or {}).get(feature_key, {}).get("names"))
-                if names:
-                    return names
-            except (OSError, json.JSONDecodeError, AttributeError):
-                pass
-
-    for container in (
-        getattr(getattr(dataset_meta, "info", None), "features", None),
-        getattr(dataset_meta, "features", None),
-    ):
-        if not isinstance(container, dict):
-            continue
-        feature = container.get(feature_key)
-        if not isinstance(feature, dict):
-            continue
-        names = _flatten_feature_names(feature.get("names"))
-        if names:
-            return names
-    return None
-
-
 def _add_gripper_masks_to_stats(
     dataset_stats: dict[str, dict[str, Any]] | None,
-    dataset_meta: Any | None,
     *,
     normalize_gripper: bool,
     dataset_feature_names: dict[str, Any] | None = None,
@@ -600,8 +561,6 @@ def _add_gripper_masks_to_stats(
             continue
 
         names = _flatten_feature_names((dataset_feature_names or {}).get(key))
-        if names is None:
-            names = _feature_names_from_meta(dataset_meta, key)
         if names is None:
             names = _flatten_feature_names(feature_stats.get("names"))
         if names is None or len(names) != dim:
@@ -1202,7 +1161,6 @@ def _prepare_pretrained_processor_overrides(
     if incoming_stats:
         masked_stats = _add_gripper_masks_to_stats(
             incoming_stats,
-            getattr(config, "_runtime_dataset_meta", None),
             normalize_gripper=config.normalize_gripper,
             dataset_feature_names=config.dataset_feature_names,
         )
@@ -1267,7 +1225,6 @@ def make_molmoact2_pre_post_processors_from_pretrained(
 def make_molmoact2_pre_post_processors(
     config: MolmoAct2Config,
     dataset_stats: dict[str, dict[str, torch.Tensor]] | None = None,
-    dataset_meta: Any | None = None,
 ) -> tuple[
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
     PolicyProcessorPipeline[PolicyAction, PolicyAction],
@@ -1302,7 +1259,6 @@ def make_molmoact2_pre_post_processors(
 
     masked_dataset_stats = _add_gripper_masks_to_stats(
         dataset_stats,
-        dataset_meta,
         normalize_gripper=config.normalize_gripper,
         dataset_feature_names=config.dataset_feature_names,
     )

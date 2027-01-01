@@ -533,7 +533,7 @@ def _make_processors_from_policy_config(
         config: The policy configuration object.
         dataset_stats: Dataset statistics for normalization.
         dataset_meta: Dataset metadata, forwarded only to factories that declare a
-            ``dataset_meta`` parameter (e.g. groot, molmoact2).
+            ``dataset_meta`` parameter (e.g. groot).
     Returns:
         A tuple containing the input (pre-processor) and output (post-processor) pipelines.
     """

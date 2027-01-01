@@ -562,17 +562,6 @@ def _apply_groot_action_decode_transform(
                 step.libero_gripper_binarize = True
 
 
-def _resolve_feature_names_from_dataset_meta(dataset_meta: Any | None, feature_key: str) -> list[str] | None:
-    features = getattr(dataset_meta, "features", {}) or {}
-    feature = features.get(feature_key) if isinstance(features, dict) else None
-    names = feature.get("names") if isinstance(feature, dict) else getattr(feature, "names", None)
-    return list(names) if names is not None else None
-
-
-def _resolve_action_feature_names_from_dataset_meta(dataset_meta: Any | None) -> list[str] | None:
-    return _resolve_feature_names_from_dataset_meta(dataset_meta, ACTION)
-
-
 def _resolve_visual_modality_keys_from_dataset_meta(dataset_meta: Any | None) -> list[str] | None:
     features = getattr(dataset_meta, "features", {}) or {}
     if not isinstance(features, dict):
@@ -833,7 +822,7 @@ def _make_relative_action_training_stats_from_dataset_meta(
     return _make_relative_action_training_stats(
         dataset,
         exclude_joints=list(config.relative_exclude_joints or []),
-        action_names=_resolve_action_feature_names_from_dataset_meta(dataset_meta),
+        action_names=config.action_feature_names,
         preserve_action_horizon=True,
     )
 
@@ -966,12 +955,11 @@ def _build_n1_7_relative_action_processor_assets(
     except Exception:
         return None
 
-    action_names = _resolve_action_feature_names_from_dataset_meta(dataset_meta)
-    if not action_names:
+    if not config.action_feature_names:
         return None
 
     groups = _infer_n1_7_action_groups(
-        action_names,
+        config.action_feature_names,
         action_dim=action_dim,
         exclude_joints=list(config.relative_exclude_joints or []),
     )
@@ -1244,7 +1232,7 @@ def make_groot_pre_post_processors(
         relative_step = RelativeActionsProcessorStep(
             enabled=True,
             exclude_joints=list(config.relative_exclude_joints or []),
-            action_names=_resolve_action_feature_names_from_dataset_meta(dataset_meta),
+            action_names=config.action_feature_names,
         )
         input_steps.insert(2, relative_step)
 
