@@ -15,13 +15,14 @@
 # limitations under the License.
 import logging
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from lerobot.configs import DatasetConfig, PreTrainedConfig, RewardModelConfig
+from lerobot.configs import DatasetConfig, MultiDatasetConfig, PreTrainedConfig, RewardModelConfig
 from lerobot.transforms import DatasetTransformPipeline, ImageTransforms
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
+from .multi_dataset import MultiLeRobotDataset
 from .storage import DEFAULT_STORAGE_FORMAT, is_bucket_root, load_dataset_metadata
 from .streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
 from .utils import resolve_episode_indices
@@ -225,8 +226,30 @@ def _make_single_dataset(
     return train_dataset, eval_dataset
 
 
+def _make_multi_dataset(
+    multi_dataset_cfg: MultiDatasetConfig,
+    model_cfg: PreTrainedConfig | RewardModelConfig,
+    *,
+    seed: int | None,
+    num_workers: int,
+) -> tuple[MultiLeRobotDataset, None]:
+    """Build every dataset of `multi_dataset_cfg` like a single one, and combine them."""
+    datasets = []
+    for dataset_cfg in multi_dataset_cfg.datasets:
+        dataset, _ = _make_single_dataset(dataset_cfg, model_cfg, seed=seed, num_workers=num_workers)
+        datasets.append(cast(LeRobotDataset, dataset))  # `MultiDatasetConfig` rejects streaming
+    return MultiLeRobotDataset(datasets), None
+
+
 def make_train_eval_datasets(
     cfg: "TrainPipelineConfig",
-) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
-    """Build the training dataset of `cfg.dataset`, and the eval dataset when `eval_split > 0.0`."""
+) -> tuple[LeRobotDataset | StreamingLeRobotDataset | MultiLeRobotDataset, LeRobotDataset | None]:
+    """Build the training dataset of `cfg.dataset`, and the eval dataset when `eval_split > 0.0`.
+
+    Several datasets are read as one `MultiLeRobotDataset`, which has no eval dataset.
+    """
+    if isinstance(cfg.dataset, MultiDatasetConfig):
+        return _make_multi_dataset(
+            cfg.dataset, cfg.trainable_config, seed=cfg.seed, num_workers=cfg.num_workers
+        )
     return _make_single_dataset(cfg.dataset, cfg.trainable_config, seed=cfg.seed, num_workers=cfg.num_workers)

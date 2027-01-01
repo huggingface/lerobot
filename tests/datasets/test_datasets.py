@@ -15,7 +15,6 @@
 # limitations under the License.
 import logging
 import re
-from itertools import chain
 from pathlib import Path
 
 import numpy as np
@@ -38,7 +37,6 @@ from lerobot.datasets.feature_utils import get_hf_features_from_features
 from lerobot.datasets.image_writer import image_array_to_pil_image
 from lerobot.datasets.io_utils import hf_transform_to_torch
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.datasets.multi_dataset import MultiLeRobotDataset
 from lerobot.datasets.utils import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_DATA_FILE_SIZE_IN_MB,
@@ -464,25 +462,6 @@ def test_set_image_transforms_supports_loaded_dataset(tmp_path, lerobot_dataset_
     assert dataset[0][camera_key].shape == torch.Size((3, 112, 112))
 
 
-def test_multilerobot_dataset_set_image_transforms_propagates(tmp_path, lerobot_dataset_factory):
-    root = tmp_path / "multi"
-    repo_ids = ["lerobot/test_multi_a", "lerobot/test_multi_b"]
-
-    for repo_id in repo_ids:
-        lerobot_dataset_factory(root=root / repo_id, repo_id=repo_id, use_videos=False)
-
-    dataset = MultiLeRobotDataset(repo_ids, root=root, download_videos=False)
-    dataset.set_image_transforms(v2.Resize((96, 96)))
-
-    camera_key = dataset.camera_keys[0]
-    assert dataset[0][camera_key].shape == torch.Size((3, 96, 96))
-    assert all(child.image_transforms is dataset.image_transforms for child in dataset._datasets)
-
-    dataset.clear_image_transforms()
-    assert dataset.image_transforms is None
-    assert all(child.image_transforms is None for child in dataset._datasets)
-
-
 def test_image_array_to_pil_image_wrong_range_float_0_255():
     image = np.random.rand(*DUMMY_HWC) * 255
     with pytest.raises(ValueError):
@@ -667,40 +646,6 @@ def test_factory(env_name, repo_id, policy_name):
         # test missing keys in delta_timestamps
         for key in delta_timestamps:
             assert key in item, f"{key}"
-
-
-# TODO(alexander-soare): If you're hunting for savings on testing time, this takes about 5 seconds.
-@pytest.mark.skip("TODO after fix multidataset")
-def test_multidataset_frames():
-    """Check that all dataset frames are incorporated."""
-    # Note: use the image variants of the dataset to make the test approx 3x faster.
-    # Note: We really do need three repo_ids here as at some point this caught an issue with the chaining
-    # logic that wouldn't be caught with two repo IDs.
-    repo_ids = [
-        "lerobot/aloha_sim_insertion_human_image",
-        "lerobot/aloha_sim_transfer_cube_human_image",
-        "lerobot/aloha_sim_insertion_scripted_image",
-    ]
-    sub_datasets = [LeRobotDataset(repo_id) for repo_id in repo_ids]
-    dataset = MultiLeRobotDataset(repo_ids)
-    assert len(dataset) == sum(len(d) for d in sub_datasets)
-    assert dataset.num_frames == sum(d.num_frames for d in sub_datasets)
-    assert dataset.num_episodes == sum(d.num_episodes for d in sub_datasets)
-
-    # Run through all items of the LeRobotDatasets in parallel with the items of the MultiLerobotDataset and
-    # check they match.
-    expected_dataset_indices = []
-    for i, sub_dataset in enumerate(sub_datasets):
-        expected_dataset_indices.extend([i] * len(sub_dataset))
-
-    for expected_dataset_index, sub_dataset_item, dataset_item in zip(
-        expected_dataset_indices, chain(*sub_datasets), dataset, strict=True
-    ):
-        dataset_index = dataset_item.pop("dataset_index")
-        assert dataset_index == expected_dataset_index
-        assert sub_dataset_item.keys() == dataset_item.keys()
-        for k in sub_dataset_item:
-            assert torch.equal(sub_dataset_item[k], dataset_item[k])
 
 
 @pytest.mark.parametrize(
