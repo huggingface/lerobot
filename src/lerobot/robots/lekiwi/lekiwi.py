@@ -181,6 +181,8 @@ class LeKiwi(Robot, ConfiguredDevice):
 
         self.bus.set_operating_mode("velocity", self.base_motors)
 
+        # A previous shutdown may have lost the stop command.
+        self.stop_base()
         self.bus.enable_torque()
 
     def setup_motors(self) -> None:
@@ -396,11 +398,9 @@ class LeKiwi(Robot, ConfiguredDevice):
 
     def disconnect(self) -> None:
         with Cleanup(self) as cleanup:
-            if self.bus.is_connected:
-                with cleanup.step("the mobile base"):
+            with cleanup.step("the mobile base"):
+                if self.bus.is_connected:
                     self.stop_base()
-            with cleanup.step("the motor bus"):
-                self.bus.disconnect(self.config.disable_torque_on_disconnect)
+            cleanup.disconnect("the motor bus", self.bus, self.config.disable_torque_on_disconnect)
             for name, cam in self.cameras.items():
-                with cleanup.step(f"camera '{name}'"):
-                    cam.disconnect()
+                cleanup.disconnect(f"camera '{name}'", cam)
