@@ -210,6 +210,6 @@ class OpenArmLeader(Teleoperator, ConfiguredDevice):
 
     def disconnect(self) -> None:
         """Disconnect from teleoperator."""
-        with Cleanup(self) as cleanup, cleanup.step("the motor bus"):
+        with Cleanup(self) as cleanup:
             # For manual control, ensure torque is disabled before disconnecting.
-            self.bus.disconnect(disable_torque=self.config.manual_control)
+            cleanup.disconnect("the motor bus", self.bus, disable_torque=self.config.manual_control)

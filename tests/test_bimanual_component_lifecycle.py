@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from lerobot.robots.bi_so_follower import BiSOFollower
 from lerobot.robots.hope_jr.hope_jr_arm import HopeJrArm
 from lerobot.robots.hope_jr.hope_jr_hand import HopeJrHand
 from lerobot.robots.koch_follower.koch_follower import KochFollower
@@ -31,7 +32,8 @@ from lerobot.teleoperators.omx_leader.omx_leader import OmxLeader
 from lerobot.teleoperators.openarm_leader.openarm_leader import OpenArmLeader
 from lerobot.teleoperators.openarm_mini.openarm_mini import OpenArmMini
 from lerobot.teleoperators.so_leader.so_leader import SOLeader
-from lerobot.utils.errors import DeviceNotConnectedError
+from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
+from lerobot.utils.lifecycle import Cleanup
 
 
 class FakeBus:
@@ -262,3 +264,71 @@ def test_lekiwi_still_stops_the_base_before_closing_the_bus():
     robot.disconnect()
 
     assert states == [(False, True)]
+
+
+def test_context_still_owns_the_bus_after_losing_a_camera():
+    robot = make_follower(SOFollower)
+    with robot:
+        robot.cameras["camera"].is_connected = False
+        assert not robot.is_connected
+        with pytest.raises(DeviceAlreadyConnectedError), robot:
+            pytest.fail("the outer context still owns the bus")
+        assert robot.bus.is_connected
+    assert not robot.bus.is_connected
+
+
+def test_bimanual_context_cannot_claim_an_arm_with_a_failed_camera():
+    robot = object.__new__(BiSOFollower)
+    robot.id = "test"
+    robot.left_arm = make_follower(SOFollower)
+    robot.right_arm = make_follower(SOFollower)
+    robot.left_arm.connect(calibrate=False)
+    robot.left_arm.cameras["camera"].is_connected = False
+    with pytest.raises(DeviceAlreadyConnectedError), robot:
+        pytest.fail("the caller still owns the left arm")
+    assert robot.left_arm.bus.is_connected
+    assert not robot.right_arm.bus.is_connected
+    robot.left_arm.disconnect()
+
+
+def test_lekiwi_reports_an_unconfirmed_stop_and_closes_the_bus():
+    robot = make_follower(LeKiwi)
+    robot.connect(calibrate=False)
+    robot.stop_base.side_effect = DeviceNotConnectedError("stop failed")
+    with pytest.raises(DeviceNotConnectedError, match="stop failed"):
+        robot.disconnect()
+    assert not robot.bus.is_connected
+    assert not robot.cameras["camera"].is_connected
+
+
+def test_lekiwi_clears_previous_velocity_before_enabling_torque():
+    robot = object.__new__(LeKiwi)
+    robot.id = "test"
+    robot.bus = MagicMock()
+    robot.arm_motors = []
+    robot.base_motors = ["left", "right", "back"]
+    robot.configure()
+    robot.bus.sync_write.assert_called_once_with(
+        "Goal_Velocity", dict.fromkeys(robot.base_motors, 0), num_retry=5
+    )
+    assert [call[0] for call in robot.bus.method_calls[-2:]] == ["sync_write", "enable_torque"]
+
+
+def test_subclass_cleanup_failure_is_retried_before_setup():
+    class ExtendedFollower(SOFollower):
+        def disconnect(self) -> None:
+            with Cleanup(self) as cleanup:
+                with cleanup.step("parent"):
+                    super().disconnect()
+                with cleanup.step("extra device"):
+                    self.extra.disconnect()
+
+    robot = make_follower(ExtendedFollower)
+    robot.extra = MagicMock()
+    robot.extra.disconnect.side_effect = [OSError("still open"), None, None]
+    robot.connect(calibrate=False)
+    with pytest.raises(OSError, match="still open"):
+        robot.disconnect()
+    robot.connect(calibrate=False)
+    assert robot.extra.disconnect.call_count == 2
+    robot.disconnect()

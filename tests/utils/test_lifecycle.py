@@ -74,8 +74,7 @@ class FakeDevice:
     def disconnect(self) -> None:
         with Cleanup(self) as cleanup:
             for index, resource in enumerate(self.resources):
-                with cleanup.step(f"resource {index}"):
-                    resource.disconnect()
+                cleanup.disconnect(f"resource {index}", resource)
 
 
 def test_connect_and_disconnect_are_idempotent():
@@ -235,3 +234,30 @@ def test_cleanup_logs_only_when_something_was_released(caplog):
         device.disconnect()
 
     assert caplog.text.count("fake device disconnected.") == 1
+
+
+def test_disconnect_reports_connection_lost_during_close():
+    bus = FakeResource(disconnect_error=DeviceNotConnectedError("lost during close"))
+    camera = FakeResource()
+    bus.connect()
+    camera.connect()
+    with pytest.raises(DeviceNotConnectedError, match="lost during close"):
+        FakeDevice(bus, camera).disconnect()
+    assert not camera.is_connected
+
+
+def test_disconnect_still_closes_resource_when_the_status_read_fails():
+    class BrokenStatus:
+        closed = False
+
+        @property
+        def is_connected(self) -> bool:
+            raise OSError("status failed")
+
+        def disconnect(self) -> None:
+            self.closed = True
+
+    resource = BrokenStatus()
+    with pytest.raises(OSError, match="status failed"), Cleanup("robot") as cleanup:
+        cleanup.disconnect("the motor bus", resource)
+    assert resource.closed

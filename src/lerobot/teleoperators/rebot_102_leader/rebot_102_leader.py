@@ -23,7 +23,7 @@ from lerobot.motors import MotorCalibration
 from lerobot.utils.decorators import check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _motorbridge_smart_servo_available, require_package
-from lerobot.utils.lifecycle import idempotent_connect
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..teleoperator import Teleoperator
 from .config_rebot_102_leader import RebotArm102LeaderTeleopConfig
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 _SETTLE_SEC = 0.01
 
 
-class RebotArm102Leader(Teleoperator):
+class RebotArm102Leader(Teleoperator, ConfiguredDevice):
     """Seeed Studio StarArm102 / reBot Arm 102 leader arm.
 
     A 7-joint (incl. gripper) leader built on FashionStar UART smart servos. Servo
@@ -71,7 +71,7 @@ class RebotArm102Leader(Teleoperator):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus is not None
+        return self._configured and self.bus is not None
 
     @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
@@ -207,8 +207,8 @@ class RebotArm102Leader(Teleoperator):
         raise NotImplementedError("Feedback is not implemented for the reBot Arm 102 leader.")
 
     def disconnect(self) -> None:
-        if self.bus is None:
-            return
-        self.bus.close()
-        self.bus = None
-        logger.info(f"{self} disconnected.")
+        with Cleanup(self) as cleanup:
+            if self.bus is not None:
+                with cleanup.step("the serial port"):
+                    self.bus.close()
+                    self.bus = None

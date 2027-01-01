@@ -25,14 +25,83 @@ provide it once, so a device only lists the resources it owns.
 """
 
 import logging
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import wraps
-from typing import Any
+from threading import Thread
+from types import TracebackType
+from typing import Any, Protocol, Self
 
-from .errors import DeviceNotConnectedError
+from .errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 
 logger = logging.getLogger(__name__)
+
+
+def join_thread(thread: Thread, *, timeout: float) -> None:
+    """Wait for a started worker. A worker that never started needs no join."""
+    if thread.is_alive():
+        thread.join(timeout=timeout)
+        if thread.is_alive():
+            raise TimeoutError(f"{thread.name} did not stop within {timeout} seconds")
+
+
+class _Resource[**P](Protocol):
+    """Existing buses and cameras can have different disconnect arguments."""
+
+    @property
+    def is_connected(self) -> bool: ...
+
+    def disconnect(self, *args: P.args, **kwargs: P.kwargs) -> None: ...
+
+
+class DeviceContext(ABC):
+    """Own a connection for the duration of a single Python context."""
+
+    _in_context = False
+
+    @property
+    @abstractmethod
+    def is_connected(self) -> bool: ...
+
+    @abstractmethod
+    def connect(self) -> None: ...
+
+    @abstractmethod
+    def disconnect(self) -> None: ...
+
+    @property
+    def _has_open_connection(self) -> bool:
+        return (
+            self._in_context or (isinstance(self, ConfiguredDevice) and self._configured) or self.is_connected
+        )
+
+    def __enter__(self) -> Self:
+        # Losing a camera changes readiness, but the outer context still owns the bus.
+        if self._has_open_connection:
+            raise DeviceAlreadyConnectedError(f"{self} already has an open connection.")
+        self.connect()
+        self._in_context = True
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        try:
+            self.disconnect()
+        except BaseException as error:
+            error.add_note(f"while exiting the context for {self}")
+            if exc_value is None:
+                raise
+            raise BaseExceptionGroup(
+                f"An error occurred while using {self}, followed by a cleanup failure",
+                [exc_value, error],
+            ) from None
+        finally:
+            self._in_context = False
 
 
 class ConfiguredDevice:
@@ -81,7 +150,7 @@ def idempotent_connect(connect: Callable[..., None]) -> Callable[..., None]:
     """
 
     @wraps(connect)
-    def wrapper(self: Any, *args: Any, **kwargs: Any) -> None:
+    def wrapper(self: DeviceContext, *args: Any, **kwargs: Any) -> None:
         if self.is_connected:
             return
         if isinstance(self, ConfiguredDevice):
@@ -112,8 +181,8 @@ class Cleanup:
     """Run every release step even when some fail, then report what failed.
 
     Use it to write an idempotent, best-effort `disconnect()`. Each `step` block either runs to completion
-    or records its exception, so one failing resource never prevents the others from being released. A
-    `DeviceNotConnectedError` inside a step means the resource was already released and counts as success.
+    or records its exception. Only tolerate a missing connection when closing an already released resource.
+    A command such as a stop still needs to report a lost connection.
 
     Leaving the outer `with` block raises a single recorded failure as is, or a `BaseExceptionGroup` when
     several steps failed. Interrupts propagate after the remaining steps run. An error from the
@@ -122,24 +191,20 @@ class Cleanup:
     Args:
         owner (`object`):
             The device being released; its string form names it in error notes and logs.
-        ignore (`tuple[type[Exception], ...]`, *optional*, defaults to `(DeviceNotConnectedError,)`):
+        ignore (`tuple[type[Exception], ...]`, *optional*, defaults to `()`):
             Exception types that mean "already released" and are silently accepted inside a step.
 
     Example:
         ```python
         def disconnect(self) -> None:
             with Cleanup(self) as cleanup:
-                with cleanup.step("the motor bus"):
-                    self.bus.disconnect()
+                cleanup.disconnect("the motor bus", self.bus)
                 for name, cam in self.cameras.items():
-                    with cleanup.step(f"camera '{name}'"):
-                        cam.disconnect()
+                    cleanup.disconnect(f"camera '{name}'", cam)
         ```
     """
 
-    def __init__(
-        self, owner: object, *, ignore: tuple[type[Exception], ...] = (DeviceNotConnectedError,)
-    ) -> None:
+    def __init__(self, owner: object, *, ignore: tuple[type[Exception], ...] = ()) -> None:
         self._owner = owner
         self._ignore = ignore
         self._errors: list[BaseException] = []
@@ -158,13 +223,31 @@ class Cleanup:
         """
         try:
             yield
-        except self._ignore:
-            return
         except BaseException as exc:
+            self._record_error(what, exc)
+        else:
+            self._released += 1
+
+    def _record_error(self, what: str, exc: BaseException) -> None:
+        if not isinstance(exc, self._ignore):
             exc.add_note(f"while releasing {what} of {self._owner}")
             self._errors.append(exc)
-            return
-        self._released += 1
+
+    def disconnect[**P](self, what: str, resource: _Resource[P], *args: P.args, **kwargs: P.kwargs) -> None:
+        """Always try to close the resource. Only tolerate a previously closed handle."""
+        already_closed = False
+        try:
+            already_closed = not resource.is_connected
+        except BaseException as exc:
+            self._record_error(what, exc)
+
+        try:
+            resource.disconnect(*args, **kwargs)
+        except BaseException as exc:
+            if not (already_closed and isinstance(exc, DeviceNotConnectedError)):
+                self._record_error(what, exc)
+        else:
+            self._released += 1
 
     def __enter__(self) -> "Cleanup":
         if isinstance(self._owner, ConfiguredDevice):
@@ -172,18 +255,20 @@ class Cleanup:
             self._owner._cleanup_pending = True
         return self
 
-    def __exit__(self, exc_type: Any, exc_value: BaseException | None, traceback: Any) -> bool:
+    def __exit__(
+        self, exc_type: Any, exc_value: BaseException | None, traceback: TracebackType | None
+    ) -> None:
+        # A parent class may have finished its own cleanup before the subclass failed.
+        if isinstance(self._owner, ConfiguredDevice):
+            self._owner._cleanup_pending = exc_value is not None or bool(self._errors)
         if exc_value is not None:
             if not self._errors:
-                return False
+                return
             # Keep the original operation error first when a finally block also failed.
             self._errors.insert(0, exc_value)
         if len(self._errors) == 1:
             raise self._errors[0]
         if self._errors:
             raise BaseExceptionGroup(f"Failed to disconnect {self._owner}", self._errors) from None
-        if isinstance(self._owner, ConfiguredDevice):
-            self._owner._cleanup_pending = False
         if self._released:
             logger.info(f"{self._owner} disconnected.")
-        return False

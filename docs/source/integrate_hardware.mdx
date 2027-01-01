@@ -211,7 +211,9 @@ def connect(self, calibrate: bool = True) -> None:
 
 This method should gracefully terminate communication with the hardware: free any related resources (threads or processes), close ports, etc.
 
-Here, we already handle this in our `SerialMotorsBus` and `Camera` classes so we just need to call their own `disconnect()` methods. Wrap each call in a `Cleanup` step: every step runs even if an earlier one failed, a resource that is already released counts as success, and the failures (if any) are raised together once everything has been attempted. This makes `disconnect()` safe to call at any time, which both the `connect()` rollback and the `with robot:` context manager rely on.
+Use `cleanup.disconnect()` for buses and cameras that raise `DeviceNotConnectedError` when already closed. Use `with cleanup.step("..."):` for operations like stopping a mobile base. A lost connection during a stop must be reported. Both helpers let the remaining steps run before raising any errors.
+
+A `with robot:` block owns the connection it opens. Entering a second block is an error even if a camera fails inside the first one.
 
 <!-- prettier-ignore-start -->
 ```python
@@ -219,11 +221,9 @@ from lerobot.utils.lifecycle import Cleanup
 
 def disconnect(self) -> None:
     with Cleanup(self) as cleanup:
-        with cleanup.step("the motor bus"):
-            self.bus.disconnect()
+        cleanup.disconnect("the motor bus", self.bus)
         for name, cam in self.cameras.items():
-            with cleanup.step(f"camera '{name}'"):
-                cam.disconnect()
+            cleanup.disconnect(f"camera '{name}'", cam)
 ```
 <!-- prettier-ignore-end -->
 

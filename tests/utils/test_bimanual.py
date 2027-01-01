@@ -17,6 +17,7 @@
 import pytest
 
 from lerobot.utils.bimanual import BimanualMixin
+from lerobot.utils.errors import DeviceAlreadyConnectedError
 
 
 class FakeArm:
@@ -235,3 +236,11 @@ def test_disconnect_groups_failures_from_both_arms():
         device.disconnect()
 
     assert exc_info.value.exceptions == (left_error, right_error)
+
+
+def test_context_cannot_take_ownership_of_one_open_arm():
+    left, right = FakeArm(connected=True), FakeArm()
+    with pytest.raises(DeviceAlreadyConnectedError), FakeBimanual(left, right):
+        pytest.fail("left arm already belongs to the caller")
+    assert left.is_connected
+    assert not left.calls and not right.calls

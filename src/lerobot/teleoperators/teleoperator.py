@@ -14,10 +14,10 @@
 
 import abc
 import builtins
-import logging
 import contextlib
+import logging
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 import draccus
 
@@ -27,14 +27,14 @@ from lerobot.motors import (
     MotorsBusBase,
 )
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, TELEOPERATORS
-from lerobot.utils.decorators import check_if_already_connected
+from lerobot.utils.lifecycle import DeviceContext
 
 from .config import TeleoperatorConfig
 
 logger = logging.getLogger(__name__)
 
 
-class Teleoperator(abc.ABC):
+class Teleoperator(DeviceContext):
     """
     The base abstract class for all LeRobot-compatible teleoperation devices.
 
@@ -65,28 +65,6 @@ class Teleoperator(abc.ABC):
 
     def __str__(self) -> str:
         return f"{self.id} {self.__class__.__name__}"
-
-    @check_if_already_connected
-    def __enter__(self) -> Self:
-        """Open a new connection. Only the context that opens it may close it on exit."""
-        self.connect()
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback) -> None:
-        """
-        Context manager exit.
-        Automatically disconnects, ensuring resources are released even on error.
-        """
-        try:
-            self.disconnect()
-        except BaseException as disconnect_error:
-            disconnect_error.add_note(f"while exiting the context for {self}")
-            if exc_value is None:
-                raise
-            raise BaseExceptionGroup(
-                f"An error occurred while using {self}, followed by a cleanup failure",
-                [exc_value, disconnect_error],
-            ) from None
 
     def __del__(self) -> None:
         """

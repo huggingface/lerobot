@@ -223,11 +223,9 @@ class SOFollower(Robot, ConfiguredDevice):
 
     def disconnect(self) -> None:
         with Cleanup(self) as cleanup:
-            with cleanup.step("the motor bus"):
-                self.bus.disconnect(self.config.disable_torque_on_disconnect)
+            cleanup.disconnect("the motor bus", self.bus, self.config.disable_torque_on_disconnect)
             for name, cam in self.cameras.items():
-                with cleanup.step(f"camera '{name}'"):
-                    cam.disconnect()
+                cleanup.disconnect(f"camera '{name}'", cam)
 
 
 SO100Follower = SOFollower

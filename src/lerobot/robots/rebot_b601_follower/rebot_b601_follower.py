@@ -26,7 +26,7 @@ from lerobot.motors import MotorCalibration
 from lerobot.utils.decorators import check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _motorbridge_available, require_package
-from lerobot.utils.lifecycle import Cleanup, idempotent_connect
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
@@ -60,7 +60,7 @@ _GRIPPER_TARGET_VEL_MAX = 3.0
 _GRIPPER_HOLD_VEL_THRESHOLD = 0.25
 
 
-class RebotB601Follower(Robot):
+class RebotB601Follower(Robot, ConfiguredDevice):
     """Seeed Studio reBot B601 follower arm (6-DOF + gripper, CAN motors).
 
     Motor communication is handled by the ``motorbridge`` package over a CAN bus,
@@ -118,7 +118,8 @@ class RebotB601Follower(Robot):
     @property
     def is_connected(self) -> bool:
         return (
-            self.bus is not None
+            self._configured
+            and self.bus is not None
             and set(self.motors) == set(self.motor_names)
             and all(cam.is_connected for cam in self.cameras.values())
         )
@@ -463,8 +464,6 @@ class RebotB601Follower(Robot):
                     self.motors = {}
 
             for name, cam in self.cameras.items():
-                with cleanup.step(f"camera '{name}'"):
-                    cam.disconnect()
+                cleanup.disconnect(f"camera '{name}'", cam)
 
         self._reset_gripper_impedance_state()
-        logger.info(f"{self} disconnected.")

@@ -16,10 +16,10 @@
 
 from typing import Any
 
-from lerobot.utils.lifecycle import Cleanup, idempotent_connect
+from .lifecycle import Cleanup, DeviceContext, idempotent_connect
 
 
-class BimanualMixin:
+class BimanualMixin(DeviceContext):
     """Lifecycle delegation for bimanual robots and teleoperators.
 
     Concrete subclasses must populate ``self.left_arm`` and ``self.right_arm`` in
@@ -35,6 +35,13 @@ class BimanualMixin:
 
     left_arm: Any
     right_arm: Any
+
+    @property
+    def _has_open_connection(self) -> bool:
+        return self._in_context or any(
+            arm._has_open_connection if isinstance(arm, DeviceContext) else arm.is_connected
+            for arm in (self.left_arm, self.right_arm)
+        )
 
     @property
     def is_connected(self) -> bool:

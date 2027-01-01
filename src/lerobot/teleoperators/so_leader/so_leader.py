@@ -144,8 +144,8 @@ class SOLeader(Teleoperator, ConfiguredDevice):
             self.bus.sync_write("Goal_Position", goals)
 
     def disconnect(self) -> None:
-        with Cleanup(self) as cleanup, cleanup.step("the motor bus"):
-            self.bus.disconnect()
+        with Cleanup(self) as cleanup:
+            cleanup.disconnect("the motor bus", self.bus)
 
 
 SO100Leader = SOLeader

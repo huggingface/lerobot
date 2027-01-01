@@ -137,5 +137,5 @@ class KochLeader(Teleoperator, ConfiguredDevice):
         raise NotImplementedError
 
     def disconnect(self) -> None:
-        with Cleanup(self) as cleanup, cleanup.step("the motor bus"):
-            self.bus.disconnect()
+        with Cleanup(self) as cleanup:
+            cleanup.disconnect("the motor bus", self.bus)

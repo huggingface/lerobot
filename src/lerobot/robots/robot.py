@@ -14,17 +14,16 @@
 
 import abc
 import builtins
-import logging
 import contextlib
+import logging
 from pathlib import Path
-from typing import Self
 
 import draccus
 
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.motors import MotorCalibration, MotorsBusBase
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, ROBOTS
-from lerobot.utils.decorators import check_if_already_connected
+from lerobot.utils.lifecycle import DeviceContext
 
 from .config import RobotConfig
 
@@ -33,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 # TODO(aliberts): action/obs typing such as Generic[ObsType, ActType] similar to gym.Env ?
 # https://github.com/Farama-Foundation/Gymnasium/blob/3287c869f9a48d99454306b0d4b4ec537f0f35e3/gymnasium/core.py#L23
-class Robot(abc.ABC):
+class Robot(DeviceContext):
     """
     The base abstract class for all LeRobot-compatible robots.
 
@@ -76,28 +75,6 @@ class Robot(abc.ABC):
 
     def __str__(self) -> str:
         return f"{self.id} {self.__class__.__name__}"
-
-    @check_if_already_connected
-    def __enter__(self) -> Self:
-        """Open a new connection. Only the context that opens it may close it on exit."""
-        self.connect()
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback) -> None:
-        """
-        Context manager exit.
-        Automatically disconnects, ensuring resources are released even on error.
-        """
-        try:
-            self.disconnect()
-        except BaseException as disconnect_error:
-            disconnect_error.add_note(f"while exiting the context for {self}")
-            if exc_value is None:
-                raise
-            raise BaseExceptionGroup(
-                f"An error occurred while using {self}, followed by a cleanup failure",
-                [exc_value, disconnect_error],
-            ) from None
 
     def __del__(self) -> None:
         """

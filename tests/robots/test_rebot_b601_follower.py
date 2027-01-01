@@ -583,3 +583,22 @@ def test_connect_disconnect():
         follower.disconnect()
         follower.disconnect()
         assert not follower.is_connected
+
+
+def test_failed_configuration_and_close_require_fresh_setup():
+    bus = _make_bus_mock()
+    bus.close.side_effect = [OSError("close failed"), None, None]
+    with (
+        patch(f"{_MODULE}.require_package", lambda *a, **kw: None),
+        patch(f"{_MODULE}.MotorBridgeController") as controller,
+        patch.object(RebotB601Follower, "configure", side_effect=[OSError("setup failed"), None]) as setup,
+    ):
+        controller.from_dm_serial.return_value = bus
+        robot = RebotB601Follower(RebotB601FollowerRobotConfig(motor_family=MotorFamily.DM, port="/dev/null"))
+        with pytest.raises(ExceptionGroup):
+            robot.connect(calibrate=False)
+        assert not robot.is_connected
+        robot.connect(calibrate=False)
+        assert setup.call_count == bus.close.call_count == 2
+        assert robot.is_connected
+        robot.disconnect()

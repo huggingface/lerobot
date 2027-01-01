@@ -248,5 +248,5 @@ class OpenArmMini(Teleoperator, ConfiguredDevice):
         self.write_goal_positions(feedback)
 
     def disconnect(self) -> None:
-        with Cleanup(self) as cleanup, cleanup.step("the motor bus"):
-            self.bus.disconnect()
+        with Cleanup(self) as cleanup:
+            cleanup.disconnect("the motor bus", self.bus)
