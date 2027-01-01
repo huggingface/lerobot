@@ -310,7 +310,7 @@ The steps run in the given order, and each one uses the names that the previous 
 
 The default transform is `use_imagenet_stats`, which is only used for policies that normalize images with a mean and std. Your list will replace the default, so repeat the step to keep it, and pass `[]` to use the statistics of the dataset.
 
-`dataset.meta` and `dataset.features` describe the stored files, and `dataset.schema` describes the features and statistics of the transformed samples:
+`dataset.meta` and `dataset.features` describe the stored files, and `dataset.schema` describes the transformed samples. Every key of a sample is in `schema.features`, which is the data, or in `schema.indicators`, which says something about the data, such as `pad.time.action` for the time steps that are padding:
 
 ```python
 from lerobot.datasets import LeRobotDataset
@@ -326,7 +326,7 @@ Time windows are read before the transforms, so `--dataset.delta_indices` uses t
 
 ### Write your own dataset transform
 
-A step has two methods. `__call__` transforms a sample, and `transform_schema` declares the features and statistics of the result:
+A step has two methods. `__call__` transforms a sample, and `transform_schema` declares the features, statistics and indicators of the result:
 
 ```python
 from dataclasses import dataclass
@@ -345,9 +345,10 @@ class BinarizeTransformStep(DatasetTransformStep):
     def __call__(self, item):
         return {**item, self.key: (item[self.key] > self.threshold).float()}
 
-    def transform_schema(self, features, stats):
+    def transform_schema(self, features, stats, indicators):
         # The statistics of the original values do not describe 0 and 1. Without them, the values are not normalized.
-        return features, {key: value for key, value in stats.items() if key != self.key}
+        stats = {key: value for key, value in stats.items() if key != self.key}
+        return features, stats, indicators
 ```
 
 Put the step in a package and pass its name to load it from the command line:

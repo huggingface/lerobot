@@ -370,6 +370,7 @@ def test_policy_trains_on_the_transformed_samples(
     assert images.shape == (2, 3, 32, 48)
     assert "phone" not in batch
     # The schema describes these samples, and the metadata still describes the stored files.
+    assert batch.keys() == dataset.schema.features.keys() | dataset.schema.indicators.keys()
     assert dataset.schema.camera_keys == [top]
     assert dataset.meta.camera_keys == ["laptop", "phone"]
 

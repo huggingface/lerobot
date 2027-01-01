@@ -33,7 +33,6 @@ from lerobot.utils.constants import (
     IMAGENET_STATS,
     PAD_PREFIX_RE,
     PAD_TIME,
-    TASK,
 )
 
 logger = logging.getLogger(__name__)
@@ -49,15 +48,16 @@ class DatasetTransformStep(draccus.ChoiceRegistry, abc.ABC):
     policy.
 
     A subclass is a dataclass, registered with ``DatasetTransformStep.register_subclass``, whose fields are its
-    configuration. ``__call__`` transforms a sample, and ``transform_schema`` the features and statistics from
-    which policies and processors are built before any sample is read. Both return new dicts and leave their
-    input unchanged. A step has no state and no randomness, and it is pickled for the DataLoader workers.
+    configuration. ``__call__`` transforms a sample, and ``transform_schema`` its description in the schema of
+    the dataset, from which policies and processors are built before any sample is read. Both return new dicts
+    and leave their input unchanged. A step has no state and no randomness, and it is pickled for the DataLoader
+    workers.
 
     The values of a sample are tensors with these shapes:
 
     - A vector ends with the shape of its feature, which is ``(1,)`` for a scalar.
     - A camera ends with ``(C, H, W)``, as uint8 or float. Image augmentation comes before the steps.
-    - A feature with a time window has a leading axis and a mask ``pad.time.{key}``.
+    - A feature with a time window has a leading axis and an indicator ``pad.time.{key}``.
     """
 
     @abc.abstractmethod
@@ -66,12 +66,13 @@ class DatasetTransformStep(draccus.ChoiceRegistry, abc.ABC):
 
     @abc.abstractmethod
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
-        """Return the features of the transformed samples and the statistics to normalize them with.
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        """Return the features, the statistics and the indicators of the transformed samples.
 
-        ``stats`` may lack any feature. Return both unchanged when the step does not affect them. Statistics
-        that no longer describe the values have to be updated, see ``map_stats``, or removed.
+        ``features`` and ``indicators`` need every key that ``__call__`` returns. ``stats`` may lack any
+        feature. Return what the step does not affect unchanged. Statistics that no longer describe the values
+        have to be updated, see ``map_stats``, or removed.
         """
 
 
@@ -134,11 +135,11 @@ class RenameFeaturesTransformStep(DatasetTransformStep):
         return self._rename(item)
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
-        if unknown := set(self.rename_map) - {*features, TASK}:
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        if unknown := set(self.rename_map) - features.keys():
             raise ValueError(f"Unknown features {sorted(unknown)}.")
-        return self._rename(features), self._rename(stats)
+        return self._rename(features), self._rename(stats), self._rename(indicators)
 
 
 @DatasetTransformStep.register_subclass("select_features")
@@ -162,11 +163,11 @@ class SelectFeaturesTransformStep(DatasetTransformStep):
         return self._select(item)
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
-        if unknown := set(self.keys) - {*features, TASK}:
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        if unknown := set(self.keys) - features.keys():
             raise ValueError(f"Unknown features {sorted(unknown)}.")
-        return self._select(features), self._select(stats)
+        return self._select(features), self._select(stats), self._select(indicators)
 
 
 @DatasetTransformStep.register_subclass("remove_features")
@@ -183,11 +184,11 @@ class RemoveFeaturesTransformStep(DatasetTransformStep):
         return self._remove(item)
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
-        if unknown := set(self.keys) - {*features, TASK}:
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        if unknown := set(self.keys) - features.keys():
             raise ValueError(f"Unknown features {sorted(unknown)}.")
-        return self._remove(features), self._remove(stats)
+        return self._remove(features), self._remove(stats), self._remove(indicators)
 
 
 @DatasetTransformStep.register_subclass("select_vector_dims")
@@ -208,8 +209,8 @@ class SelectVectorDimsTransformStep(DatasetTransformStep):
         return {**item, **{key: self._select(item[key]) for key in self.keys}}
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
         features = dict(features)
         for key in self.keys:
             names = _dim_names(features[key])
@@ -218,7 +219,7 @@ class SelectVectorDimsTransformStep(DatasetTransformStep):
                 "shape": (*features[key]["shape"][:-1], len(self.indices)),
                 "names": names and [names[i] for i in self.indices],
             }
-        return features, map_stats(stats, self.keys, self._select)
+        return features, map_stats(stats, self.keys, self._select), indicators
 
 
 @DatasetTransformStep.register_subclass("concat_vectors")
@@ -243,9 +244,9 @@ class ConcatVectorsTransformStep(DatasetTransformStep):
         return item
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
-        features, stats = dict(features), dict(stats)
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        features, stats, indicators = dict(features), dict(stats), dict(indicators)
         parts = [features.pop(key) for key in self.keys]
         if self.output_key in features:
             raise ValueError(f"The dataset already has a feature {self.output_key!r}.")
@@ -257,6 +258,11 @@ class ConcatVectorsTransformStep(DatasetTransformStep):
             "shape": (*parts[0]["shape"][:-1], len(names)),
             "names": names if any(names) else None,
         }
+        time_pads = [
+            indicators.pop(f"{PAD_TIME}.{key}") for key in self.keys if f"{PAD_TIME}.{key}" in indicators
+        ]
+        if time_pads:
+            indicators[f"{PAD_TIME}.{self.output_key}"] = time_pads[0]
 
         missing = [key for key in self.keys if key not in stats]
         part_stats = [stats.pop(key) for key in self.keys if key in stats]
@@ -273,7 +279,7 @@ class ConcatVectorsTransformStep(DatasetTransformStep):
             logger.warning(
                 f"{missing} have no statistics, so {self.output_key!r} has none and will not be normalized."
             )
-        return features, stats
+        return features, stats, indicators
 
 
 @DatasetTransformStep.register_subclass("rescale_vectors")
@@ -300,13 +306,13 @@ class RescaleVectorsTransformStep(DatasetTransformStep):
         return {**item, **{key: self._rescale(item[key]) for key in self.keys}}
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
         features = dict(features)
         for key in self.keys:
             if not features[key]["dtype"].startswith("float"):
                 features[key] = {**features[key], "dtype": "float32"}
-        return features, map_stats(stats, self.keys, self._rescale)
+        return features, map_stats(stats, self.keys, self._rescale), indicators
 
 
 @DatasetTransformStep.register_subclass("resize_images")
@@ -326,15 +332,15 @@ class ResizeImagesTransformStep(DatasetTransformStep):
         return {**item, **{key: F.resize(item[key], size, interpolation=mode) for key in self.keys}}
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
         features = dict(features)
         for key in self.keys:
             names, shape = features[key].get("names"), features[key]["shape"]
             channels_first = names and names[0] in ("channel", "channels")
             shape = (shape[0], *self.size) if channels_first else (*self.size, shape[2])
             features[key] = {**features[key], "shape": shape}
-        return features, stats
+        return features, stats, indicators
 
 
 @DatasetTransformStep.register_subclass("use_imagenet_stats")
@@ -346,15 +352,16 @@ class UseImagenetStatsTransformStep(DatasetTransformStep):
         return item
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
         imagenet = {name: torch.tensor(value, dtype=torch.float32) for name, value in IMAGENET_STATS.items()}
         rgb_keys = [
             key
             for key, ft in features.items()
             if ft["dtype"] in ("video", "image") and 3 in (ft["shape"][0], ft["shape"][-1])
         ]
-        return features, {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
+        stats = {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
+        return features, stats, indicators
 
 
 def _has_ndim(item: dict[str, Any], key: str, ndim: int) -> bool:
@@ -386,9 +393,9 @@ class DatasetTransformPipeline:
         return {key: value.squeeze(-1) if _has_ndim(item, key, 1) else value for key, value in item.items()}
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
-        """Return the features of the transformed samples and the statistics to normalize them with."""
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        """Return the features, the statistics and the indicators of the transformed samples."""
         for step in self.steps:
-            features, stats = step.transform_schema(features, stats)
-        return features, stats
+            features, stats, indicators = step.transform_schema(features, stats, indicators)
+        return features, stats, indicators

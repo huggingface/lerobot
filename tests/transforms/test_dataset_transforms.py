@@ -63,7 +63,10 @@ def test_transform_schema_describes_the_transformed_samples() -> None:
             RemoveFeaturesTransformStep(keys=["force"]),
         ]
     )
-    new_features, new_stats = pipeline.transform_schema(features, stats)
+    indicators = {
+        f"{PAD_TIME}.{key}": {"dtype": "bool", "shape": (steps,), "names": None} for key in features
+    }
+    new_features, new_stats, new_indicators = pipeline.transform_schema(features, stats, indicators)
     # The second call fails if the first one changes the sample.
     for _ in range(2):
         out = pipeline(item)
@@ -71,6 +74,7 @@ def test_transform_schema_describes_the_transformed_samples() -> None:
         torch.testing.assert_close(out[ACTION], action * 0.5)
 
     assert out.keys() == {OBS_STATE, ACTION, f"{PAD_TIME}.{OBS_STATE}", f"{PAD_TIME}.{ACTION}"}
+    assert out.keys() == new_features.keys() | new_indicators.keys()
     assert out[f"{PAD_TIME}.{OBS_STATE}"].equal(item[f"{PAD_TIME}.arm"])
     assert new_features == {
         OBS_STATE: {"dtype": "float32", "shape": (4,), "names": ["j2", "j0", "j3", "closed"]},
