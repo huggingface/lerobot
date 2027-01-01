@@ -344,8 +344,8 @@ class EpisodicStrategy(RolloutStrategy):
             precise_sleep(max(sleep_t, 0.0))
             timestamp = time.perf_counter() - start_t
 
-    def teardown(self, ctx: RolloutContext) -> None:
-        """Finalise dataset, stop listener, push to hub, and disconnect hardware."""
+    def _finalize_recording(self, ctx: RolloutContext) -> None:
+        """Finalise dataset, stop listener and push to hub."""
         cfg = ctx.runtime.cfg
         play_sounds = cfg.play_sounds
 
@@ -371,9 +371,4 @@ class EpisodicStrategy(RolloutStrategy):
             logger.info("Dataset uploaded to hub")
             log_say("Dataset uploaded to hub", play_sounds)
 
-        self._teardown_hardware(
-            ctx.hardware,
-            return_to_initial_position=cfg.return_to_initial_position,
-        )
         log_say("Exiting", play_sounds)
-        logger.info("Episodic strategy teardown complete")

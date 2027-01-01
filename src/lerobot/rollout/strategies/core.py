@@ -402,9 +402,17 @@ class RolloutStrategy(abc.ABC):
         re-primes at every ``/start``, and each segment gets its own cadence report.
         """
 
-    @abc.abstractmethod
     def teardown(self, ctx: RolloutContext) -> None:
-        """Cleanup: finalize dataset, stop threads, disconnect hardware."""
+        """Release hardware before waiting for dataset writes or uploads."""
+        with Cleanup("the rollout strategy", ignore=()) as cleanup:
+            with cleanup.step("hardware"):
+                self._teardown_hardware(ctx.hardware, ctx.runtime.cfg.return_to_initial_position)
+            with cleanup.step("recording"):
+                self._finalize_recording(ctx)
+
+    def _finalize_recording(self, ctx: RolloutContext) -> None:
+        """Stop listeners and finish recordings. The default strategy records nothing."""
+        return None
 
 
 # ---------------------------------------------------------------------------

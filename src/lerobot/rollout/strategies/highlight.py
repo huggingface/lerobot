@@ -209,8 +209,8 @@ class HighlightStrategy(RolloutStrategy):
                     with contextlib.suppress(Exception), self._episode_lock:
                         dataset.save_episode()
 
-    def teardown(self, ctx: RolloutContext) -> None:
-        """Stop listeners, finalise the dataset, and disconnect hardware."""
+    def _finalize_recording(self, ctx: RolloutContext) -> None:
+        """Stop listeners and finalise the dataset."""
         play_sounds = ctx.runtime.cfg.play_sounds
         logger.info("Stopping highlight recording")
         log_say("Stopping highlight recording", play_sounds)
@@ -236,12 +236,6 @@ class HighlightStrategy(RolloutStrategy):
                 ):
                     logger.info("Dataset uploaded to hub")
                     log_say("Dataset uploaded to hub", play_sounds)
-
-        self._teardown_hardware(
-            ctx.hardware,
-            return_to_initial_position=ctx.runtime.cfg.return_to_initial_position,
-        )
-        logger.info("Highlight strategy teardown complete")
 
     def _setup_keyboard(self, shutdown_event: ThreadingEvent) -> None:
         """Set up a keyboard listener for the save and push keys.

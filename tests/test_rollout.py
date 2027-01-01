@@ -1175,6 +1175,22 @@ def _make_sentry(ctx, multiplier: int):
     return strategy
 
 
+def test_disconnect_and_dataset_failure_are_both_reported():
+    ctx, dataset = _make_loop_ctx(fps=30, multiplier=1, num_ticks=1)
+    ctx.runtime.cfg.return_to_initial_position = False
+    strategy = _make_sentry(ctx, multiplier=1)
+    robot_error = OSError("close failed")
+    dataset_error = OSError("write failed")
+    ctx.hardware.robot_wrapper.inner.disconnect.side_effect = robot_error
+    dataset.finalize.side_effect = dataset_error
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        strategy.teardown(ctx)
+
+    assert exc_info.value.exceptions == (robot_error, dataset_error)
+    ctx.hardware.teleop.disconnect.assert_called_once_with()
+
+
 def test_sentry_records_once_per_interpolation_cycle():
     ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=8)
 
