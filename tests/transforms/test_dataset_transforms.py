@@ -22,6 +22,7 @@ from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
 from lerobot.lerobot_types import TransitionKey
 from lerobot.processor import NormalizerProcessorStep, create_transition
 from lerobot.transforms import (
+    AddPadMarkersTransformStep,
     ConcatVectorsTransformStep,
     DatasetTransformPipeline,
     FillMissingFeatureLikeTransformStep,
@@ -176,20 +177,24 @@ def test_padding_makes_two_datasets_fit_in_one_batch() -> None:
         "language_events": [{"role": "user", "content": "wave"}],
     }
 
-    pipeline = DatasetTransformPipeline(
+    # A step without an effect, such as `fill_language` for `small`, marks the same as `add_pad_markers`.
+    fill_language = FillMissingFeatureWithShapeTransformStep("language_events", shape=(1,), dtype="language")
+    markers = [f"{PAD_KEY}.gripper", f"{PAD_DIM}.{OBS_STATE}", f"{PAD_SIZE}.front"]
+    complete_large = DatasetTransformPipeline([fill_language, AddPadMarkersTransformStep(markers)])
+    complete_small = DatasetTransformPipeline(
         [
-            FillMissingFeatureWithShapeTransformStep("language_events", shape=(1,), dtype="language"),
+            fill_language,
             FillMissingFeatureWithShapeTransformStep("gripper", shape=(1,), dtype="float64", time_steps=2),
             PadVectorsTransformStep(keys=[OBS_STATE], size=3),
             PadImagesTransformStep(keys=["front"], size=(3, 4)),
         ]
     )
     window = {f"{PAD_TIME}.gripper": {"dtype": "bool", "shape": (2,), "names": None}}
-    features, _, indicators = pipeline.transform_schema(large_features, {}, window)
-    small_schema = pipeline.transform_schema(small_features, {}, {})
+    features, _, indicators = complete_large.transform_schema(large_features, {}, window)
+    small_schema = complete_small.transform_schema(small_features, {}, {})
     assert (features, indicators) == (small_schema[0], small_schema[2])
 
-    batch = lerobot_collate_fn([pipeline(large), pipeline(small)])
+    batch = lerobot_collate_fn([complete_large(large), complete_small(small)])
     assert batch.keys() == features.keys() | indicators.keys()
     assert batch[OBS_STATE].tolist() == [[1, 1, 1], [1, 1, 0]]
     assert batch[f"{PAD_DIM}.{OBS_STATE}"].tolist() == [[False, False, False], [False, False, True]]

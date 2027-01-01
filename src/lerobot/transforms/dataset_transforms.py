@@ -577,6 +577,44 @@ class PadImagesTransformStep(DatasetTransformStep):
         return features, stats, indicators
 
 
+@DatasetTransformStep.register_subclass("add_pad_markers")
+@dataclass
+class AddPadMarkersTransformStep(DatasetTransformStep):
+    """Add ``markers``, such as ``pad.dim.action``, for features that have no padding.
+
+    A dataset that needs no padding gets the markers of the datasets that it shares a batch with from this step,
+    because the samples of a batch need the same keys. The features do not change.
+    """
+
+    markers: list[str]
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        item = dict(item)
+        for marker in self.markers:
+            key = PAD_PREFIX_RE.sub("", marker)
+            if marker == f"{PAD_DIM}.{key}":
+                item[marker] = torch.zeros(item[key].shape[-1], dtype=torch.bool)
+            elif marker == f"{PAD_SIZE}.{key}":
+                item[marker] = torch.tensor(item[key].shape[-2:])
+            else:
+                item[marker] = torch.tensor(False)
+        return item
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        indicators = dict(indicators)
+        for marker in self.markers:
+            key = PAD_PREFIX_RE.sub("", marker)
+            if marker == f"{PAD_DIM}.{key}":
+                indicators[marker] = _marker("bool", features[key]["shape"][-1])
+            elif marker == f"{PAD_SIZE}.{key}":
+                indicators[marker] = _marker("int64", 2)
+            else:
+                indicators[marker] = _marker("bool")
+        return features, stats, indicators
+
+
 def _has_ndim(item: dict[str, Any], key: str, ndim: int) -> bool:
     """Whether ``item[key]`` is a tensor of a feature with ``ndim`` dimensions, not counting a time window."""
     if PAD_PREFIX_RE.match(key) or not isinstance(item[key], torch.Tensor):
