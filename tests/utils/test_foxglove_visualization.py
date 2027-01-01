@@ -120,6 +120,38 @@ def test_playback_times_ns():
     assert fv._playback_times_ns(NoHF()) == [0, 100_000_000, 200_000_000]
 
 
+@pytest.mark.dataset
+def test_playback_times_ns_skips_embedded_images() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    datasets = pytest.importorskip("datasets")
+    pytest.importorskip("av")
+    from PIL import Image
+
+    from lerobot.datasets.io_utils import hf_transform_to_torch
+
+    hf_dataset = datasets.Dataset.from_dict(
+        {"timestamp": [0.125, 0.375], "observation.images.front": [Image.new("RGB", (2, 2))] * 2}
+    ).with_transform(hf_transform_to_torch)
+    with patch.object(
+        datasets.Image, "decode_example", side_effect=AssertionError("Unexpected image decode")
+    ):
+        assert fv._playback_times_ns(SimpleNamespace(hf_dataset=hf_dataset)) == [125_000_000, 375_000_000]
+    assert hf_dataset[0]["observation.images.front"].shape == (3, 2, 2)
+
+
+@pytest.mark.dataset
+def test_playback_times_ns_preserves_cross_column_transform() -> None:
+    from types import SimpleNamespace
+
+    datasets = pytest.importorskip("datasets")
+    hf_dataset = datasets.Dataset.from_dict({"timestamp": [0.0], "corrected_time": [0.125]})
+    hf_dataset.set_transform(lambda batch: {"timestamp": batch["corrected_time"]})
+    dataset = SimpleNamespace(hf_dataset=hf_dataset, select_columns=hf_dataset.select_columns)
+    assert fv._playback_times_ns(dataset) == [125_000_000]
+
+
 def test_prediction_logs_the_first_env_on_prediction_topics(monkeypatch):
     import sys
     from types import SimpleNamespace

@@ -43,7 +43,7 @@ from .constants import (
     SUCCESS,
     TRUNCATED,
 )
-from .import_utils import require_package
+from .import_utils import _av_available, _datasets_available, require_package
 
 # Static schema shared by all scalar topics. Each message carries a flat list of ``{label, value}``
 # pairs rather than one field per feature, so the same schema fits any robot regardless of which
@@ -516,11 +516,20 @@ def _frame_to_scalars(sample: dict, key: str, labels: list[str] | None = None) -
 
 
 def _playback_times_ns(dataset) -> list[int]:
-    """Per-frame timestamps in nanoseconds, read without decoding video."""
-    if hasattr(dataset, "hf_dataset"):
-        return [int(round(float(t) * 1e9)) for t in dataset.hf_dataset["timestamp"]]
-    # Storage formats without hf_dataset (e.g. lance): timestamps lie on the fps grid.
-    return [int(round(i * 1e9 / dataset.fps)) for i in range(len(dataset))]
+    """Per-frame timestamps in nanoseconds, skipping embedded images with the default transform."""
+    hf_dataset = getattr(dataset, "hf_dataset", None)
+    if hf_dataset is None:
+        # Storage formats without hf_dataset (e.g. Lance) use the fps grid.
+        return [int(round(i * 1e9 / dataset.fps)) for i in range(len(dataset))]
+
+    if _datasets_available and _av_available and hasattr(hf_dataset, "select_columns"):
+        # Import lazily so plotting without the dataset extra still works.
+        from lerobot.datasets.io_utils import hf_transform_to_torch
+
+        # HF decodes entire rows with a transform. Only LeRobot's transform is known to be column-wise.
+        if hf_dataset.format["format_kwargs"].get("transform") is hf_transform_to_torch:
+            hf_dataset = hf_dataset.select_columns("timestamp")
+    return [int(round(float(t) * 1e9)) for t in hf_dataset["timestamp"]]
 
 
 def serve_foxglove_dataset_playback(
