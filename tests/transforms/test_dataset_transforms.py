@@ -24,6 +24,8 @@ from lerobot.processor import NormalizerProcessorStep, create_transition
 from lerobot.transforms import (
     ConcatVectorsTransformStep,
     DatasetTransformPipeline,
+    FillMissingFeatureLikeTransformStep,
+    FillMissingFeatureWithShapeTransformStep,
     PadImagesTransformStep,
     PadVectorsTransformStep,
     RemoveFeaturesTransformStep,
@@ -34,7 +36,7 @@ from lerobot.transforms import (
     SelectVectorDimsTransformStep,
 )
 from lerobot.utils.collate import lerobot_collate_fn
-from lerobot.utils.constants import ACTION, OBS_STATE, PAD_DIM, PAD_SIZE, PAD_TIME
+from lerobot.utils.constants import ACTION, OBS_STATE, PAD_DIM, PAD_KEY, PAD_SIZE, PAD_TIME
 
 
 def _measure_stats(values: torch.Tensor) -> dict[str, np.ndarray]:
@@ -100,65 +102,106 @@ def test_padding_of_vectors_stays_marked_and_zero() -> None:
         "arm": {"dtype": "float32", "shape": (2,), "names": ["j0", "j1"]},
         "hand": {"dtype": "float32", "shape": (1,), "names": ["open"]},
     }
-    # No value is 0, so that every 0 is padding.
-    item = {"arm": torch.tensor([3.0, 4.0]), "hand": torch.tensor(5.0)}
     values = torch.linspace(0, 1, 100)[:, None]
     stats = {key: _measure_stats(values.expand(-1, *ft["shape"])) for key, ft in features.items()}
+    window = {"dtype": "bool", "shape": (2,), "names": None}
+    # Two time steps in which no value is 0, so that every 0 is padding.
+    item = {"arm": torch.tensor([[3.0, 4.0], [3.0, 4.0]]), "hand": torch.tensor([5.0, 5.0])}
+    item |= {f"{PAD_TIME}.{key}": torch.tensor([True, False]) for key in features}
+
     pipeline = DatasetTransformPipeline(
         [
+            FillMissingFeatureLikeTransformStep(key="base", like="arm"),
+            FillMissingFeatureLikeTransformStep(key=OBS_STATE, like="arm"),
             PadVectorsTransformStep(keys=["arm"], size=3),
-            ConcatVectorsTransformStep(keys=["arm", "hand"], output_key=ACTION),
-            SelectVectorDimsTransformStep(keys=[ACTION], indices=[2, 3, 0, 1]),
+            ConcatVectorsTransformStep(keys=["arm", "hand", "base"], output_key=ACTION),
+            SelectVectorDimsTransformStep(keys=[ACTION], indices=[5, 3, 0, 1]),
             PadVectorsTransformStep(keys=[ACTION], size=6),
         ]
     )
-    new_features, new_stats, new_indicators = pipeline.transform_schema(features, stats, {})
+    new_features, new_stats, new_indicators = pipeline.transform_schema(
+        features, stats, {f"{PAD_TIME}.{key}": window for key in features}
+    )
     out = pipeline(item)
 
-    is_pad = out[f"{PAD_DIM}.{ACTION}"]
-    assert out[ACTION].tolist() == [0, 5, 3, 4, 0, 0]
-    assert is_pad.equal(out[ACTION] == 0)
+    is_pad = torch.tensor([True, False, False, False, True, True])
+    assert out.keys() == new_features.keys() | new_indicators.keys()
+    assert out[ACTION].tolist() == [[0, 5, 3, 4, 0, 0]] * 2
+    assert out[f"{PAD_DIM}.{ACTION}"].equal(is_pad)
+    assert out[f"{PAD_TIME}.{ACTION}"].tolist() == [True, False]
+    assert out[OBS_STATE].tolist() == [[0, 0]] * 2
+    assert out[f"{PAD_TIME}.{OBS_STATE}"].tolist() == [False, False]
     assert new_features == {
-        ACTION: {"dtype": "float32", "shape": (6,), "names": [None, "open", "j0", "j1", None, None]}
+        ACTION: {"dtype": "float32", "shape": (6,), "names": [None, "open", "j0", "j1", None, None]},
+        OBS_STATE: {"dtype": "float32", "shape": (2,), "names": None},
     }
-    assert new_indicators == {f"{PAD_DIM}.{ACTION}": {"dtype": "bool", "shape": (6,), "names": None}}
+    assert new_indicators == {
+        f"{PAD_TIME}.{ACTION}": window,
+        f"{PAD_DIM}.{ACTION}": {"dtype": "bool", "shape": (6,), "names": None},
+        f"{PAD_TIME}.{OBS_STATE}": window,
+        f"{PAD_KEY}.{OBS_STATE}": {"dtype": "bool", "shape": (), "names": None},
+    }
     for mode in NormalizationMode:
         normalizer = NormalizerProcessorStep(
             features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(6,))},
             norm_map={FeatureType.ACTION: mode},
             stats=new_stats,
         )
-        normalized = normalizer(create_transition(action=out[ACTION][None]))[TransitionKey.ACTION][0]
-        assert is_pad.equal(normalized == 0), mode
+        normalized = normalizer(create_transition(action=out[ACTION]))[TransitionKey.ACTION]
+        assert is_pad.equal((normalized == 0).all(dim=0)), mode
 
 
 def test_padding_makes_two_datasets_fit_in_one_batch() -> None:
-    steps = [
-        PadVectorsTransformStep(keys=[OBS_STATE], size=3),
-        PadImagesTransformStep(keys=["front"], size=(4, 6)),
-    ]
-    samples, schemas = [], []
-    # The first dataset needs no padding. Every value of both is 1, so that a 0 is padding.
-    for dim, height, width in ((3, 4, 6), (2, 3, 5)):
-        features = {
-            OBS_STATE: {"dtype": "float32", "shape": (dim,), "names": None},
-            "front": {
-                "dtype": "video",
-                "shape": (height, width, 3),
-                "names": ["height", "width", "channels"],
-            },
-        }
-        item = {OBS_STATE: torch.ones(dim), "front": torch.ones(3, height, width)}
-        samples.append(DatasetTransformPipeline(steps)(item))
-        schemas.append(DatasetTransformPipeline(steps).transform_schema(features, {}, {}))
+    # `large` only lacks the language column. Every value is 1, so that a 0 is padding.
+    camera_names = ["height", "width", "channels"]
+    large_features = {
+        OBS_STATE: {"dtype": "float64", "shape": (3,), "names": None},
+        "gripper": {"dtype": "float64", "shape": (1,), "names": None},
+        "front": {"dtype": "video", "shape": (3, 4, 3), "names": camera_names},
+    }
+    large = {
+        OBS_STATE: torch.ones(3),
+        "gripper": torch.ones(2),
+        f"{PAD_TIME}.gripper": torch.tensor([True, False]),
+        "front": torch.ones(3, 3, 4),
+    }
+    small_features = {
+        OBS_STATE: {"dtype": "float64", "shape": (2,), "names": None},
+        "front": {"dtype": "video", "shape": (2, 3, 3), "names": camera_names},
+        "language_events": {"dtype": "language", "shape": (1,), "names": None},
+    }
+    small = {
+        OBS_STATE: torch.ones(2),
+        "front": torch.ones(3, 2, 3),
+        "language_events": [{"role": "user", "content": "wave"}],
+    }
 
-    assert schemas[0] == schemas[1]
-    batch = lerobot_collate_fn(samples)
-    assert batch[f"{PAD_DIM}.{OBS_STATE}"].equal(batch[OBS_STATE] == 0)
-    for image, (height, width) in zip(batch["front"], batch[f"{PAD_SIZE}.front"], strict=True):
-        assert image[:, :height, :width].eq(1).all()
-        assert image.sum() == 3 * height * width
+    pipeline = DatasetTransformPipeline(
+        [
+            FillMissingFeatureWithShapeTransformStep("language_events", shape=(1,), dtype="language"),
+            FillMissingFeatureWithShapeTransformStep("gripper", shape=(1,), dtype="float64", time_steps=2),
+            PadVectorsTransformStep(keys=[OBS_STATE], size=3),
+            PadImagesTransformStep(keys=["front"], size=(3, 4)),
+        ]
+    )
+    window = {f"{PAD_TIME}.gripper": {"dtype": "bool", "shape": (2,), "names": None}}
+    features, _, indicators = pipeline.transform_schema(large_features, {}, window)
+    small_schema = pipeline.transform_schema(small_features, {}, {})
+    assert (features, indicators) == (small_schema[0], small_schema[2])
 
-    resize = ResizeImagesTransformStep(keys=["front"], size=(2, 3))
+    batch = lerobot_collate_fn([pipeline(large), pipeline(small)])
+    assert batch.keys() == features.keys() | indicators.keys()
+    assert batch[OBS_STATE].tolist() == [[1, 1, 1], [1, 1, 0]]
+    assert batch[f"{PAD_DIM}.{OBS_STATE}"].tolist() == [[False, False, False], [False, False, True]]
+    assert batch["gripper"].tolist() == [[1, 1], [0, 0]]
+    assert batch["gripper"].dtype == torch.float32
+    assert batch[f"{PAD_TIME}.gripper"].tolist() == [[True, False], [False, False]]
+    assert batch[f"{PAD_KEY}.gripper"].tolist() == [False, True]
+    assert batch["front"][:, 0].tolist() == [[[1, 1, 1, 1]] * 3, [[1, 1, 1, 0]] * 2 + [[0, 0, 0, 0]]]
+    assert batch[f"{PAD_SIZE}.front"].tolist() == [[3, 4], [2, 3]]
+    assert batch["language_events"] == [[], small["language_events"]]
+    assert batch[f"{PAD_KEY}.language_events"].tolist() == [True, False]
+
+    resize = ResizeImagesTransformStep(keys=["front"], size=(6, 8))
     with pytest.raises(ValueError, match="before `pad_images`"):
-        DatasetTransformPipeline([*steps, resize]).transform_schema(features, {}, {})
+        resize.transform_schema(features, {}, indicators)

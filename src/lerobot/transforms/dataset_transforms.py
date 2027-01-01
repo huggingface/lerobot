@@ -32,6 +32,7 @@ from lerobot.utils.constants import (
     DEFAULT_FEATURES,
     IMAGENET_STATS,
     PAD_DIM,
+    PAD_KEY,
     PAD_PREFIX_RE,
     PAD_SIZE,
     PAD_TIME,
@@ -265,10 +266,11 @@ class ConcatVectorsTransformStep(DatasetTransformStep):
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
         item = dict(item)
         time_pads = [item.pop(f"{PAD_TIME}.{key}") for key in self.keys if f"{PAD_TIME}.{key}" in item]
-        if any(f"{PAD_DIM}.{key}" in item for key in self.keys):
+        if any(f"{kind}.{key}" in item for kind in (PAD_DIM, PAD_KEY) for key in self.keys):
             item[f"{PAD_DIM}.{self.output_key}"] = torch.cat(
                 [
                     item.pop(f"{PAD_DIM}.{key}", torch.zeros(item[key].shape[-1], dtype=torch.bool))
+                    | item.pop(f"{PAD_KEY}.{key}", False)
                     for key in self.keys
                 ]
             )
@@ -298,7 +300,10 @@ class ConcatVectorsTransformStep(DatasetTransformStep):
         if time_pads:
             indicators[f"{PAD_TIME}.{self.output_key}"] = time_pads[0]
         dim_pads = [
-            indicators.pop(f"{PAD_DIM}.{key}") for key in self.keys if f"{PAD_DIM}.{key}" in indicators
+            indicators.pop(f"{kind}.{key}")
+            for kind in (PAD_DIM, PAD_KEY)
+            for key in self.keys
+            if f"{kind}.{key}" in indicators
         ]
         if dim_pads:
             indicators[f"{PAD_DIM}.{self.output_key}"] = _marker("bool", len(names))
@@ -402,6 +407,92 @@ class UseImagenetStatsTransformStep(DatasetTransformStep):
             if ft["dtype"] in ("video", "image") and 3 in (ft["shape"][0], ft["shape"][-1])
         ]
         stats = {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
+        return features, stats, indicators
+
+
+@DatasetTransformStep.register_subclass("fill_missing_feature_like")
+@dataclass
+class FillMissingFeatureLikeTransformStep(DatasetTransformStep):
+    """Add the feature ``key`` as zeros in the format of the feature ``like``, unless the dataset has it.
+
+    The format includes the time window. ``pad.key.{key}`` is true when the feature was added.
+    """
+
+    key: str
+    like: str
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        item = dict(item)
+        if self.key not in item:
+            item[self.key] = torch.zeros_like(item[self.like])
+            item[f"{PAD_KEY}.{self.key}"] = torch.tensor(True)
+            if f"{PAD_TIME}.{self.like}" in item:
+                item[f"{PAD_TIME}.{self.key}"] = torch.zeros_like(item[f"{PAD_TIME}.{self.like}"])
+        item.setdefault(f"{PAD_KEY}.{self.key}", torch.tensor(False))
+        return item
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        features, stats, indicators = dict(features), dict(stats), dict(indicators)
+        if self.key not in features:
+            like = features[self.like]
+            # The names of a camera are its axes, but those of a vector only describe the values of `like`.
+            names = like.get("names") if like["dtype"] in ("image", "video") else None
+            features[self.key] = {**like, "names": names}
+            if self.like in stats:
+                stats[self.key] = {
+                    name: np.full(np.shape(value), NEUTRAL_STATS[name])
+                    for name, value in stats[self.like].items()
+                    if name in NEUTRAL_STATS
+                }
+            if f"{PAD_TIME}.{self.like}" in indicators:
+                indicators[f"{PAD_TIME}.{self.key}"] = indicators[f"{PAD_TIME}.{self.like}"]
+        indicators[f"{PAD_KEY}.{self.key}"] = _marker("bool")
+        return features, stats, indicators
+
+
+@DatasetTransformStep.register_subclass("fill_missing_feature_with_shape")
+@dataclass
+class FillMissingFeatureWithShapeTransformStep(DatasetTransformStep):
+    """Add the feature ``key`` as zeros of ``shape``, unless the dataset has it.
+
+    ``time_steps`` is the length of its time window in the datasets that have it. With ``dtype="language"``, it
+    is a language column without messages. Use ``fill_missing_feature_like`` for a camera. ``pad.key.{key}`` is
+    true when the feature was added.
+    """
+
+    key: str
+    shape: tuple[int, ...]
+    dtype: str = "float32"
+    time_steps: int | None = None
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        item = dict(item)
+        if self.key not in item:
+            window = () if self.time_steps is None else (self.time_steps,)
+            if self.dtype == "language":
+                item[self.key] = []
+            else:
+                # Parquet datasets return all integers as int64 and all floats as float32.
+                item[self.key] = torch.tensor(np.zeros((*window, *self.shape), self.dtype).tolist())
+            item[f"{PAD_KEY}.{self.key}"] = torch.tensor(True)
+            if window:
+                item[f"{PAD_TIME}.{self.key}"] = torch.zeros(window, dtype=torch.bool)
+        item.setdefault(f"{PAD_KEY}.{self.key}", torch.tensor(False))
+        return item
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        features, stats, indicators = dict(features), dict(stats), dict(indicators)
+        if self.key not in features:
+            features[self.key] = {"dtype": self.dtype, "shape": self.shape, "names": None}
+            if self.dtype != "language":
+                stats[self.key] = {name: np.full(self.shape, value) for name, value in NEUTRAL_STATS.items()}
+            if self.time_steps is not None:
+                indicators[f"{PAD_TIME}.{self.key}"] = _marker("bool", self.time_steps)
+        indicators[f"{PAD_KEY}.{self.key}"] = _marker("bool")
         return features, stats, indicators
 
 
