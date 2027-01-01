@@ -23,7 +23,7 @@ from lerobot.motors import (
     SerialMotorsBus,
 )
 from lerobot.utils.decorators import check_if_not_connected
-from lerobot.utils.lifecycle import Cleanup, idempotent_connect
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..teleoperator import Teleoperator
 from .config_koch_leader import KochLeaderConfig
@@ -31,7 +31,7 @@ from .config_koch_leader import KochLeaderConfig
 logger = logging.getLogger(__name__)
 
 
-class KochLeader(Teleoperator):
+class KochLeader(Teleoperator, ConfiguredDevice):
     """
     - [Koch v1.0](https://github.com/AlexanderKoch-Koch/low_cost_robot), with and without the wrist-to-elbow
         expansion, developed by Alexander Koch from [Tau Robotics](https://tau-robotics.com)
@@ -67,7 +67,7 @@ class KochLeader(Teleoperator):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus.is_connected
+        return self._configured and self.bus.is_connected
 
     @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:

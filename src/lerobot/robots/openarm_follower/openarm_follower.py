@@ -23,7 +23,7 @@ from lerobot.cameras import DepthCamera, make_cameras_from_configs
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.motors import DamiaoMotorsBus, Motor, MotorCalibration, MotorNormMode, NameOrID
 from lerobot.utils.decorators import check_if_not_connected
-from lerobot.utils.lifecycle import Cleanup, idempotent_connect
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
@@ -36,7 +36,7 @@ from .config_openarm_follower import (
 logger = logging.getLogger(__name__)
 
 
-class OpenArmFollower(Robot):
+class OpenArmFollower(Robot, ConfiguredDevice):
     """
     OpenArms Follower Robot which uses CAN bus communication to control 7 DOF arm with a gripper.
     The arm uses Damiao motors in MIT control mode.
@@ -124,7 +124,11 @@ class OpenArmFollower(Robot):
     @property
     def is_connected(self) -> bool:
         """Check if robot is connected."""
-        return self.bus.is_connected and all(cam.is_connected for cam in self.cameras.values())
+        return (
+            self._configured
+            and self.bus.is_connected
+            and all(cam.is_connected for cam in self.cameras.values())
+        )
 
     @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:

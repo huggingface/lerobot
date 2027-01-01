@@ -28,7 +28,7 @@ from lerobot.motors import (
     SerialMotorsBus,
 )
 from lerobot.utils.decorators import check_if_not_connected
-from lerobot.utils.lifecycle import Cleanup, idempotent_connect
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
@@ -37,7 +37,7 @@ from .config_omx_follower import OmxFollowerConfig
 logger = logging.getLogger(__name__)
 
 
-class OmxFollower(Robot):
+class OmxFollower(Robot, ConfiguredDevice):
     """
     - [OMX](https://github.com/ROBOTIS-GIT/open_manipulator),
         expansion, developed by Woojin Wie and Junha Cha from [ROBOTIS](https://ai.robotis.com/)
@@ -97,7 +97,11 @@ class OmxFollower(Robot):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus.is_connected and all(cam.is_connected for cam in self.cameras.values())
+        return (
+            self._configured
+            and self.bus.is_connected
+            and all(cam.is_connected for cam in self.cameras.values())
+        )
 
     @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:

@@ -23,7 +23,7 @@ from lerobot.motors import (
     SerialMotorsBus,
 )
 from lerobot.utils.decorators import check_if_not_connected
-from lerobot.utils.lifecycle import Cleanup, idempotent_connect
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..teleoperator import Teleoperator
 from .config_so_leader import SOLeaderTeleopConfig
@@ -52,7 +52,7 @@ _HOMING_POSITION_DIAGRAM = r"""
 """
 
 
-class SOLeader(Teleoperator):
+class SOLeader(Teleoperator, ConfiguredDevice):
     """Generic SO leader base for SO-100/101/10X teleoperators."""
 
     config_class = SOLeaderTeleopConfig
@@ -85,7 +85,7 @@ class SOLeader(Teleoperator):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus.is_connected
+        return self._configured and self.bus.is_connected
 
     @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:

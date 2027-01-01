@@ -27,7 +27,7 @@ from lerobot.motors import (
     SerialMotorsBus,
 )
 from lerobot.utils.decorators import check_if_not_connected
-from lerobot.utils.lifecycle import Cleanup, idempotent_connect
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
@@ -36,7 +36,7 @@ from .config_hope_jr import HopeJrArmConfig
 logger = logging.getLogger(__name__)
 
 
-class HopeJrArm(Robot):
+class HopeJrArm(Robot, ConfiguredDevice):
     config_class = HopeJrArmConfig
     name = "hope_jr_arm"
     supports_position_hold = True
@@ -88,7 +88,11 @@ class HopeJrArm(Robot):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus.is_connected and all(cam.is_connected for cam in self.cameras.values())
+        return (
+            self._configured
+            and self.bus.is_connected
+            and all(cam.is_connected for cam in self.cameras.values())
+        )
 
     @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:

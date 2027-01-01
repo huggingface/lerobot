@@ -26,7 +26,7 @@ from lerobot.motors import (
     SerialMotorsBus,
 )
 from lerobot.utils.decorators import check_if_not_connected
-from lerobot.utils.lifecycle import Cleanup, idempotent_connect
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..teleoperator import Teleoperator
 from .config_openarm_mini import OpenArmMiniConfig
@@ -45,7 +45,7 @@ JOINT_REMAP = {"joint_6": "joint_7", "joint_7": "joint_6"}
 GRIPPER_TELEOP_TO_DEGREES = -0.65
 
 
-class OpenArmMini(Teleoperator):
+class OpenArmMini(Teleoperator, ConfiguredDevice):
     """OpenArm Mini single-arm teleoperator (Feetech STS3215, 7DOF + gripper).
 
     For the bimanual setup, see :class:`BiOpenArmMini` which composes two of these.
@@ -90,7 +90,7 @@ class OpenArmMini(Teleoperator):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus.is_connected
+        return self._configured and self.bus.is_connected
 
     @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:

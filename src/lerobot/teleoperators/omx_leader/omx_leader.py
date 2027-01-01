@@ -25,7 +25,7 @@ from lerobot.motors import (
     SerialMotorsBus,
 )
 from lerobot.utils.decorators import check_if_not_connected
-from lerobot.utils.lifecycle import Cleanup, idempotent_connect
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..teleoperator import Teleoperator
 from .config_omx_leader import OmxLeaderConfig
@@ -33,7 +33,7 @@ from .config_omx_leader import OmxLeaderConfig
 logger = logging.getLogger(__name__)
 
 
-class OmxLeader(Teleoperator):
+class OmxLeader(Teleoperator, ConfiguredDevice):
     """
     - [OMX](https://github.com/ROBOTIS-GIT/open_manipulator),
         expansion, developed by Woojin Wie and Junha Cha from [ROBOTIS](https://ai.robotis.com/)
@@ -68,7 +68,7 @@ class OmxLeader(Teleoperator):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus.is_connected
+        return self._configured and self.bus.is_connected
 
     @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:

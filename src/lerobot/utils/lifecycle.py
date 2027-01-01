@@ -35,6 +35,18 @@ from .errors import DeviceNotConnectedError
 logger = logging.getLogger(__name__)
 
 
+class ConfiguredDevice:
+    """Track setup separately from open ports for devices that need both.
+
+    Include `self._configured` in `is_connected`. The connect decorator sets it only
+    after setup returns. Entering `Cleanup(self)` revokes it before the first release.
+    If any release fails, the next connect first retries the entire disconnect.
+    """
+
+    _configured: bool = False
+    _cleanup_pending: bool = False
+
+
 def idempotent_connect(connect: Callable[..., None]) -> Callable[..., None]:
     """Skip repeated connections and roll back failed setup, including on interruption.
 
@@ -72,8 +84,14 @@ def idempotent_connect(connect: Callable[..., None]) -> Callable[..., None]:
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> None:
         if self.is_connected:
             return
+        if isinstance(self, ConfiguredDevice):
+            if self._cleanup_pending:
+                self.disconnect()
+            self._configured = False
         try:
             connect(self, *args, **kwargs)
+            if isinstance(self, ConfiguredDevice):
+                self._configured = True
         except BaseException as connect_error:
             connect_error.add_note(f"while connecting {self}")
             try:
@@ -149,6 +167,9 @@ class Cleanup:
         self._released += 1
 
     def __enter__(self) -> "Cleanup":
+        if isinstance(self._owner, ConfiguredDevice):
+            self._owner._configured = False
+            self._owner._cleanup_pending = True
         return self
 
     def __exit__(self, exc_type: Any, exc_value: BaseException | None, traceback: Any) -> bool:
@@ -161,6 +182,8 @@ class Cleanup:
             raise self._errors[0]
         if self._errors:
             raise BaseExceptionGroup(f"Failed to disconnect {self._owner}", self._errors) from None
+        if isinstance(self._owner, ConfiguredDevice):
+            self._owner._cleanup_pending = False
         if self._released:
             logger.info(f"{self._owner} disconnected.")
         return False

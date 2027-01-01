@@ -20,7 +20,7 @@ import time
 from lerobot.lerobot_types import RobotAction
 from lerobot.motors import DamiaoMotorsBus, Motor, MotorCalibration, MotorNormMode, MotorState
 from lerobot.utils.decorators import check_if_not_connected
-from lerobot.utils.lifecycle import Cleanup, idempotent_connect
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..teleoperator import Teleoperator
 from .config_openarm_leader import OpenArmLeaderConfig
@@ -28,7 +28,7 @@ from .config_openarm_leader import OpenArmLeaderConfig
 logger = logging.getLogger(__name__)
 
 
-class OpenArmLeader(Teleoperator):
+class OpenArmLeader(Teleoperator, ConfiguredDevice):
     """
     OpenArm Leader/Teleoperator Arm with Damiao motors.
 
@@ -82,7 +82,7 @@ class OpenArmLeader(Teleoperator):
     @property
     def is_connected(self) -> bool:
         """Check if teleoperator is connected."""
-        return self.bus.is_connected
+        return self._configured and self.bus.is_connected
 
     @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:

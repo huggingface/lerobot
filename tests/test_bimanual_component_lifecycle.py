@@ -220,3 +220,45 @@ def test_bimanual_arm_teleoperator_disconnect_attempts_an_unknown_partial_state(
     teleop.disconnect()
 
     teleop.bus.disconnect.assert_called_once()
+
+
+@pytest.mark.parametrize("cls", FOLLOWER_CLASSES + TELEOPERATOR_CLASSES)
+def test_open_bus_after_failed_rollback_needs_cleanup_before_setup(cls):
+    if cls in FOLLOWER_CLASSES:
+        device = make_follower(cls)
+        device.cameras = {}
+    else:
+        device = make_teleoperator(cls)
+    setup_error = RuntimeError("configuration failed")
+    close_error = OSError("close failed")
+    device.configure.side_effect = [setup_error, None]
+    device.bus.disconnect_error = close_error
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        device.connect(calibrate=False)
+
+    assert exc_info.value.exceptions == (setup_error, close_error)
+    assert device.bus.is_connected
+    assert not device.is_connected
+    with pytest.raises(OSError, match="close failed"):
+        device.connect(calibrate=False)
+    device.configure.assert_called_once_with()
+
+    device.bus.disconnect_error = None
+    device.connect(calibrate=False)
+    assert device.bus.connect_calls == 2
+    assert device.configure.call_count == 2
+    assert device.is_connected
+    device.disconnect()
+
+
+def test_lekiwi_still_stops_the_base_before_closing_the_bus():
+    robot = make_follower(LeKiwi)
+    robot.connect(calibrate=False)
+    states = []
+    robot.stop_base.side_effect = lambda: states.append((robot.is_connected, robot.bus.is_connected))
+
+    robot.disconnect()
+    robot.disconnect()
+
+    assert states == [(False, True)]
