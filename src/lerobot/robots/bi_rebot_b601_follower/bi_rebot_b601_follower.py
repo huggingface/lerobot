@@ -69,6 +69,7 @@ class BiRebotB601Follower(BimanualMixin, Robot):
             gripper_torque_limit=config.left_arm_config.gripper_torque_limit,
             gripper_hold_torque_limit=config.left_arm_config.gripper_hold_torque_limit,
             joint_limits=config.left_arm_config.joint_limits,
+            use_velocity_and_torque=config.left_arm_config.use_velocity_and_torque,
         )
         right_arm_config = RebotB601FollowerRobotConfig(
             id=f"{config.id}_right" if config.id else None,
@@ -90,6 +91,7 @@ class BiRebotB601Follower(BimanualMixin, Robot):
             gripper_torque_limit=config.right_arm_config.gripper_torque_limit,
             gripper_hold_torque_limit=config.right_arm_config.gripper_hold_torque_limit,
             joint_limits=config.right_arm_config.joint_limits,
+            use_velocity_and_torque=config.right_arm_config.use_velocity_and_torque,
         )
 
         self.left_arm = RebotB601Follower(left_arm_config)
@@ -109,6 +111,13 @@ class BiRebotB601Follower(BimanualMixin, Robot):
         }
 
     @property
+    def _motor_observation_ft(self) -> dict[str, type]:
+        return {
+            **{f"left_{k}": v for k, v in self.left_arm._motor_observation_ft.items()},
+            **{f"right_{k}": v for k, v in self.right_arm._motor_observation_ft.items()},
+        }
+
+    @property
     def _cameras_ft(self) -> dict[str, tuple]:
         out: dict[str, tuple] = {}
         for k, v in self.left_arm._cameras_ft.items():
@@ -119,7 +128,7 @@ class BiRebotB601Follower(BimanualMixin, Robot):
 
     @cached_property
     def observation_features(self) -> dict[str, type | tuple]:
-        return {**self._motors_ft, **self._cameras_ft}
+        return {**self._motor_observation_ft, **self._cameras_ft}
 
     @cached_property
     def action_features(self) -> dict[str, type]:

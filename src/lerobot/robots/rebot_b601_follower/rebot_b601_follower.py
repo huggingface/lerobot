@@ -97,9 +97,10 @@ class RebotB601Follower(Robot):
 
     @property
     def _motor_observation_ft(self) -> dict[str, type]:
-        features: dict[str, type] = {f"{motor}.pos": float for motor in self.motor_names}
-        if self.config.use_velocity_and_torque:
-            for motor in self.motor_names:
+        features: dict[str, type] = {}
+        for motor in self.motor_names:
+            features[f"{motor}.pos"] = float
+            if self.config.use_velocity_and_torque:
                 features[f"{motor}.vel"] = float
                 features[f"{motor}.torque"] = float
         return features
@@ -306,10 +307,11 @@ class RebotB601Follower(Robot):
         for motor, state in states.items():
             obs_dict[f"{motor}.pos"] = positions[motor]
             if self.config.use_velocity_and_torque:
-                obs_dict[f"{motor}.vel"] = self._motor_to_public_position(motor, math.degrees(state.vel))
+                direction = self.profile.joint_directions[motor]
+                obs_dict[f"{motor}.vel"] = math.degrees(state.vel) * direction
                 # Torque is a generalized force, so it follows the same sign change
                 # as position when converting from motor coordinates to public joints.
-                obs_dict[f"{motor}.torque"] = float(state.torq) * self.profile.joint_directions[motor]
+                obs_dict[f"{motor}.torque"] = float(state.torq) * direction
         dt_ms = (time.perf_counter() - start) * 1e3
         logger.debug(f"{self} read state: {dt_ms:.1f}ms")
 

@@ -366,10 +366,10 @@ def test_get_observation_exposes_velocity_and_torque_when_enabled(family, expect
         use_velocity_and_torque=True,
     ) as robot:
         obs = robot.get_observation()
-        assert set(obs) == {
+        assert list(obs) == [
             f"{motor}.{field}" for motor in robot.motor_names for field in ("pos", "vel", "torque")
-        }
-        assert set(obs) == set(robot.observation_features)
+        ]
+        assert list(obs) == list(robot.observation_features)
         assert all(obs[f"{motor}.pos"] == pytest.approx(expected_position) for motor in robot.motor_names)
         assert all(obs[f"{motor}.vel"] == 0.0 for motor in robot.motor_names)
         assert all(obs[f"{motor}.torque"] == 0.0 for motor in robot.motor_names)
@@ -614,3 +614,55 @@ def test_bimanual_accepts_per_arm_motor_families():
     assert robot.right_arm.config.max_relative_target == 5.0
     assert robot.right_arm.config.gripper_torque_limit == 2.0
     assert robot.right_arm.config.id == "pair_right"
+
+
+def test_bimanual_forwards_use_velocity_and_torque():
+    left_bus = _make_bus_mock([10.0] * len(JOINT_NAMES))
+    right_bus = _make_bus_mock([10.0] * len(JOINT_NAMES))
+    with (
+        patch(f"{_MODULE}.require_package", lambda *a, **kw: None),
+        patch(f"{_MODULE}.MotorBridgeController") as controller_cls,
+        patch(f"{_MODULE}.MotorBridgeMode", MagicMock()),
+    ):
+        controller_cls.from_dm_serial.return_value = left_bus
+        controller_cls.return_value = right_bus
+        robot = BiRebotB601Follower(
+            BiRebotB601FollowerConfig(
+                id="pair",
+                left_arm_config=RebotB601FollowerConfig(
+                    motor_family=MotorFamily.DM,
+                    port="/dev/null0",
+                    use_velocity_and_torque=True,
+                ),
+                right_arm_config=RebotB601FollowerConfig(
+                    motor_family=MotorFamily.RS,
+                    port="can0",
+                    use_velocity_and_torque=False,
+                ),
+            )
+        )
+        assert robot.left_arm.config.use_velocity_and_torque is True
+        assert robot.right_arm.config.use_velocity_and_torque is False
+
+        expected_action_keys = [f"left_{m}.pos" for m in JOINT_NAMES] + [
+            f"right_{m}.pos" for m in JOINT_NAMES
+        ]
+        expected_obs_keys = [
+            f"left_{m}.{field}" for m in JOINT_NAMES for field in ("pos", "vel", "torque")
+        ] + [f"right_{m}.pos" for m in JOINT_NAMES]
+        assert list(robot.action_features) == expected_action_keys
+        assert list(robot.observation_features) == expected_obs_keys
+
+        robot.connect(calibrate=False)
+        try:
+            state = robot.left_arm.motors["shoulder_lift"].get_state.return_value
+            state.vel = math.radians(15.0)
+            state.torq = 0.5
+
+            obs = robot.get_observation()
+            assert list(obs) == expected_obs_keys
+            assert obs["left_shoulder_lift.vel"] == pytest.approx(15.0)
+            assert obs["left_shoulder_lift.torque"] == pytest.approx(0.5)
+            assert obs["right_shoulder_pan.pos"] == pytest.approx(-10.0)
+        finally:
+            robot.disconnect()
