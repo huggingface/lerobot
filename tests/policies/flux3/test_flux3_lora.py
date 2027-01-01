@@ -426,12 +426,11 @@ def test_actual_trainer_peft_ema_checkpoint_and_resume(tmp_path):
 
     loader_config = config(cfg, 4)
     loader_config.max_eval_samples = 3
-    loaded_dataset = LeRobotDataset("test/so101", root=root)
+    loaded_dataset = LeRobotDataset("test/so101", root=root, sampler=cfg.training_sampler)
     _, eval_loader = make_dataloaders(
         loader_config, loaded_dataset, loaded_dataset, 0, SimpleNamespace(device_type="cpu", dp_world_size=1)
     )
-    assert len(eval_loader.dataset) == 3
-    assert [int(eval_loader.dataset[i]["frame_index"]) for i in range(3)] == [1, 2, 3]
+    assert [int(frame) for batch in eval_loader for frame in batch["frame_index"]] == [1, 2, 3]
     train(config(cfg, 4))
     checkpoint = tmp_path / "train/checkpoints/000004"
     train_config = json.loads((checkpoint / "pretrained_model/train_config.json").read_text())
