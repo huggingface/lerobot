@@ -65,14 +65,14 @@ def test_basic_renaming():
     assert processed_obs["unchanged_key"] == "keep_me"
 
 
-def test_renaming_preserves_temporal_padding_keys():
+def test_renaming_preserves_padding_keys():
     processor = RenameObservationsProcessorStep(rename_map={"image": "observation.images.camera1"})
     transition = create_transition(
         observation={
             "image": torch.zeros(1),
             "image_padding_mask": torch.ones(1, dtype=torch.bool),
         },
-        complementary_data={"pad.time.image": torch.ones(1, dtype=torch.bool)},
+        complementary_data={f"pad.{kind}.image": torch.ones(1) for kind in ("time", "dim", "size", "key")},
     )
 
     processed = processor(transition)
@@ -81,7 +81,9 @@ def test_renaming_preserves_temporal_padding_keys():
         "observation.images.camera1",
         "observation.images.camera1_padding_mask",
     }
-    assert set(processed[TransitionKey.COMPLEMENTARY_DATA]) == {"pad.time.observation.images.camera1"}
+    assert set(processed[TransitionKey.COMPLEMENTARY_DATA]) == {
+        f"pad.{kind}.observation.images.camera1" for kind in ("time", "dim", "size", "key")
+    }
 
 
 def test_raw_batch_keys_are_renamed_before_transition_grouping():

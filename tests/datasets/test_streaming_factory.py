@@ -384,6 +384,7 @@ def test_policy_trains_on_the_transformed_samples(
     policy = make_policy(cfg.policy, ds_schema=dataset.schema, ds_meta=dataset.meta)
     preprocessor, _ = make_pre_post_processors(cfg.policy, dataset_stats=dataset.schema.stats)
     batch = _preprocess_dataset_batch(batch, dataset.schema.camera_keys, cfg.rename_map, preprocessor)
+    assert batch.keys() >= dataset.schema.indicators.keys()
     mean, std = (torch.tensor(IMAGENET_STATS[name]) for name in ("mean", "std"))
     torch.testing.assert_close(batch[top], (images - mean) / std)
     loss, _ = policy.forward(batch)
