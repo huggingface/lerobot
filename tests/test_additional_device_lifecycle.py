@@ -23,6 +23,8 @@ from lerobot.robots.earthrover_mini_plus.robot_earthrover_mini_plus import Earth
 from lerobot.robots.lekiwi.lekiwi_client import LeKiwiClient
 from lerobot.teleoperators.gamepad.teleop_gamepad import GamepadTeleop
 from lerobot.teleoperators.keyboard.teleop_keyboard import KeyboardTeleop
+from lerobot.teleoperators.phone import teleop_phone
+from lerobot.teleoperators.phone.config_phone import PhoneConfig, PhoneOS
 from lerobot.utils.errors import DeviceNotConnectedError
 
 
@@ -172,3 +174,23 @@ def test_keyboard_connect_rolls_back_a_listener_startup_failure(monkeypatch):
 
     assert teleop.listener is None
     assert FailingKeyboardListener.instances[0].stop_calls == 1
+
+
+def test_android_reconnect_waits_for_previous_worker(monkeypatch):
+    monkeypatch.setattr(teleop_phone, "require_package", MagicMock())
+    server = MagicMock()
+    monkeypatch.setattr(teleop_phone, "Teleop", server)
+    phone = teleop_phone.AndroidPhone(PhoneConfig(phone_os=PhoneOS.ANDROID))
+    worker = MagicMock()
+    phone.calibrate = MagicMock()
+    with patch.object(teleop_phone.threading, "Thread", return_value=worker):
+        phone.connect()
+        with pytest.raises(TimeoutError):
+            phone.disconnect()
+        assert not phone.is_connected
+        with pytest.raises(TimeoutError):
+            phone.connect()
+        server.assert_called_once()
+        worker.is_alive.return_value = False
+        phone.disconnect()
+        assert phone._teleop_thread is None
