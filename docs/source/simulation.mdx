@@ -57,6 +57,10 @@ Each `step()` advances every unfinished environment in the batch once. An enviro
 
 A reply carries the frames of every environment in the batch and must fit `max_payload_bytes` (32 MiB by default) at both ends, or the server refuses the batch when it opens. For large batches or high resolution cameras, raise it on the server (`max_payload_bytes` in the YAML's `zenoh` section, next to `listen_endpoints`) and on the client (`--env.server.max_payload_bytes`, or `--robot.env.server.max_payload_bytes`).
 
+### Save the evaluation as a dataset
+
+To save every episode as a [LeRobot dataset](./datasets_explained), with the reward and success of each frame, add `--eval.recording=true --eval.batch_size=1`. There is one dataset per task, in `recordings/<task>/` in `--output_dir`. To collect training episodes instead, see [Record in simulation](#record-in-simulation).
+
 ## Run a sim robot
 
 The same environment as a batched env and as a sim robot:
@@ -97,7 +101,7 @@ When the policy is late, holding a sim robot does not advance physics. Simulator
 
 Recorded episodes follow the environment's. `lerobot-record` and the episodic rollout strategy restart the simulated environment at the start of each episode, and end it when the environment's episode ends (success, termination or its step limit) or when its duration is up, whichever comes first. Each recorded episode is therefore one simulated episode, from its initial state. Nothing needs resetting by hand, so skip the reset phase between episodes with `--dataset.reset_time_s=0`, and with the episodic rollout strategy also pass `--strategy.reset_to_initial_position=false`.
 
-When an episode ends, the robot stops: it ignores actions and keeps its final state, and `latest` keeps the final reward, termination and success. Teleoperation and the base rollout strategy then start a new episode (the strategy also resets the policy), and replay stops. To record with a policy, use the episodic rollout strategy. Real robots are unaffected: their episodes are timed, and their scene is reset by hand. For success rates, evaluate with `lerobot-eval` and a batched env.
+When an episode ends, the robot stops: it ignores actions and keeps its final state, and `latest` keeps the final reward, termination and success. Teleoperation and the base rollout strategy then start a new episode (the strategy also resets the policy), and replay stops. To record with a policy, use the episodic rollout strategy. Real robots are unaffected: their episodes are timed, and their scene is reset by hand. For success rates, evaluate with `lerobot-eval` and a batched env, which can also [save its episodes as a dataset](#save-the-evaluation-as-a-dataset).
 
 ### Remote inference
 

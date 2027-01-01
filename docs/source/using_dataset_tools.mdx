@@ -95,14 +95,15 @@ LeRobot provides several utilities for manipulating datasets:
 6. **Modify Tasks** - Change the natural-language task descriptions associated with episodes
 7. **Convert to Video** - Convert image-based datasets to video format for efficient storage (RGB and depth cameras are encoded with separate encoders)
 8. **Re-encode Videos** - Re-encode an existing video dataset's RGB and/or depth streams with new encoder settings
-9. **Show the Info of Datasets** - Show the summary of datasets information such as number of episode etc.
+9. **Recompute Statistics** - Recompute the statistics used to normalize the data
+10. **Show the Info of Datasets** - Show the summary of datasets information such as number of episode etc.
 
 The core implementation is in `lerobot.datasets.dataset_tools`.
 An example script detailing how to use the tools API is available in `examples/dataset/use_dataset_tools.py`.
 
 ## Command-Line Tool: lerobot-edit-dataset
 
-`lerobot-edit-dataset` is a command-line script for editing datasets. It can be used to delete episodes, split datasets, merge datasets, remove features, modify tasks, convert image datasets to video format, re-encode videos, recompute stats and show dataset info. Adding features is only available through the Python API (`lerobot.datasets.dataset_tools`).
+`lerobot-edit-dataset` is a command-line script for editing datasets. It can be used to delete episodes, split datasets, merge datasets, remove features, modify tasks, convert image datasets to video format, re-encode videos, recompute stats and show dataset info. Adding features is only available in Python: see [Add features](#add-features-python).
 
 Run `lerobot-edit-dataset --help` for more information on the configuration of each operation.
 
@@ -177,6 +178,13 @@ Change the natural-language task descriptions attached to episodes. This is usef
 
 > [!WARNING]
 > `modify_tasks` modifies the dataset **in-place** (updating `meta/tasks.parquet`, the `task_index` column in the data files, the `tasks` column in the episode metadata, and `total_tasks` in `meta/info.json`). The `--new_repo_id` and `--new_root` parameters are ignored for this operation.
+
+> [!NOTE]
+> This operation needs the dataset on your computer. For a dataset from the Hub, download it to your LeRobot folder first:
+>
+> ```bash
+> hf download lerobot/pusht --repo-type dataset --local-dir ~/.cache/huggingface/lerobot/lerobot/pusht
+> ```
 
 ```bash
 # Set a single task for all episodes
@@ -297,6 +305,13 @@ lerobot-edit-dataset \
 
 Re-encode the videos of an existing video dataset with different encoder settings, without going back to raw frames. RGB videos use the `rgb_encoder` and depth videos use the `depth_encoder`. On the command line both encoders always have settings (the defaults, unless you change them), so a stream type you don't configure is re-encoded with the default settings unless it already uses them.
 
+> [!NOTE]
+> This operation needs the dataset on your computer. For a dataset from the Hub, download it to your LeRobot folder first:
+>
+> ```bash
+> hf download lerobot/pusht --repo-type dataset --local-dir ~/.cache/huggingface/lerobot/lerobot/pusht
+> ```
+
 ```bash
 # Re-encode all RGB videos with new settings (saves to lerobot/pusht_reencoded by default)
 lerobot-edit-dataset \
@@ -325,6 +340,45 @@ To re-encode only one stream type and leave the other untouched, use the Python 
 
 > [!NOTE]
 > When re-encoding depth videos, the existing depth quantization parameters (`depth_min`, `depth_max`, `shift`, `use_log`) and the `is_depth_map` flag are **preserved** — re-encoding only changes the codec/quality of the stored stream, not how depth is dequantized on load.
+
+#### Recompute Statistics
+
+Recompute the statistics of states, actions and other numeric features in `meta/stats.json`, which LeRobot uses to normalize the data before training. Do this when:
+
+- you added a feature that your policy uses, since [new features](#add-features-python) have no statistics yet;
+- your policy uses quantiles (`q01`, `q99`) and your older dataset doesn't have them;
+- you train with [relative actions](./action_representations).
+
+> [!NOTE]
+> This operation needs the dataset on your computer. For a dataset from the Hub, download it to your LeRobot folder first:
+>
+> ```bash
+> hf download lerobot/pusht --repo-type dataset --local-dir ~/.cache/huggingface/lerobot/lerobot/pusht
+> ```
+
+```bash
+# Saves a copy with new statistics to lerobot/pusht_recomputed_stats
+lerobot-edit-dataset \
+    --repo_id lerobot/pusht \
+    --operation.type recompute_stats
+```
+
+To change the dataset itself instead of a copy, add `--new_repo_id lerobot/pusht --operation.overwrite true`. The previous statistics are lost.
+
+**Parameters:**
+
+- `overwrite`: Allow changing the dataset in place (default: `false`).
+- `relative_action`: Compute the action statistics for relative actions (default: `false`).
+- `relative_exclude_joints`: With `relative_action`, the joints that stay absolute (default: the gripper).
+- `chunk_size`: With `relative_action`, the action chunk size. Use the same value as `--policy.chunk_size` (default: 50).
+- `num_workers`: With `relative_action`, the number of parallel threads (default: 0).
+
+> [!WARNING]
+> `recompute_stats` doesn't recompute **all** the statistics. These stay as they were:
+>
+> - **Camera images**, even with `skip_image_video=false`. This rarely matters: by default, training uses the ImageNet statistics for cameras (`--dataset.use_imagenet_stats=true`).
+> - **Statistics of each episode**, stored in `meta/episodes/`. Deleting or splitting episodes rebuilds `stats.json` from them, which loses what you recomputed. Recompute the statistics **last**, after these operations.
+> - **Index columns**: `timestamp`, `frame_index`, `episode_index`, `index` and `task_index`.
 
 ### Show the information of datasets
 
@@ -363,4 +417,40 @@ lerobot-edit-dataset \
     --push_to_hub true
 ```
 
-There is also a tool for adding features to a dataset that is not yet covered in `lerobot-edit-dataset`.
+## Add features (Python)
+
+Use `add_features` to add a value to every frame, such as a reward or a success label. Give either an array with one value per frame, or a function that computes the value of each frame:
+
+```python
+import numpy as np
+from lerobot.datasets import LeRobotDataset, add_features
+
+dataset = LeRobotDataset("lerobot/pusht")
+
+# One value per frame, in the order of the dataset
+rewards = np.zeros(dataset.meta.total_frames, dtype=np.float32)
+
+
+# Or a function. `frame_index` starts at 0 in each episode.
+def progress(row, episode_index, frame_index):
+    return frame_index / dataset.meta.episodes[episode_index]["length"]
+
+
+new_dataset = add_features(
+    dataset,
+    features={
+        "reward": (rewards, {"dtype": "float32", "shape": (1,), "names": None}),
+        "progress": (progress, {"dtype": "float32", "shape": (1,), "names": None}),
+    },
+    repo_id="YOUR_USER/pusht_with_reward",
+)
+```
+
+This saves a copy in your LeRobot folder and leaves the original dataset unchanged. To upload it, call `new_dataset.push_to_hub()`.
+
+To add and remove features in one pass, use `modify_features(dataset, add_features={...}, remove_features=[...], repo_id=...)`. It copies the dataset only once.
+
+> [!NOTE]
+> New features have no statistics. If your policy uses them, [recompute the statistics](#recompute-statistics) before training, after any other edit.
+
+To store the output of a reward model, use [dataset scores](./reward_scoring) instead: they don't copy the dataset.

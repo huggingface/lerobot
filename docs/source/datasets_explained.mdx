@@ -1,6 +1,6 @@
 # What's in a LeRobot dataset
 
-A [dataset](./glossary#dataset) holds the [episodes](./glossary#episode) recorded on a robot: what its cameras saw, where its joints were, and the [actions](./glossary#action) it was given, at every moment. LeRobot records, shares and trains on datasets in one format, `LeRobotDataset` (version 3.0), whatever the robot.
+A [dataset](./glossary#dataset) holds the [episodes](./glossary#episode) recorded on a robot: the [observations](./glossary#observation) it saw (camera frames, joint values) and the [actions](./glossary#action) it was given, at every moment. By default, LeRobot records, shares and trains on datasets in one format, `LeRobotDataset` (version 3.0), whatever the robot.
 
 > [!TIP]
 > Keep a dataset open in the [Dataset Visualizer](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/svla_so101_pickplace/episode_0) while you read. This one has 50 episodes of an SO-101 arm putting a brick into a box.
@@ -9,6 +9,7 @@ A [dataset](./glossary#dataset) holds the [episodes](./glossary#episode) recorde
 
 - An **episode** is one attempt at the task, from start to end, with a task text such as "Pick up the cube and put it in the box". A dataset is a list of episodes.
 - A **frame** is one moment of an episode. Frames are recorded at a fixed rate, set by `fps`: 30 frames per second for most robots.
+- **Annotations** are optional and add more detail to an episode than its task text: language annotations such as subtasks or bounding boxes (see [Language columns and recipes](./language_and_recipes)), or per-frame rewards from a reward model (see [Score episodes with a reward model](./reward_scoring)).
 
 <img
   class="block dark:hidden"
@@ -59,7 +60,7 @@ my_dataset/
 ```
 
 - **Many episodes share each file**, so a dataset with thousands of episodes has only a few large files, which are fast to download and stream. `meta/episodes/` records where each episode starts and ends in them.
-- **Camera images are stored as MP4 videos**, which are much smaller than separate images. LeRobot decodes the frames it needs during training.
+- **Camera images are stored as MP4 videos**, which are much smaller than separate images. LeRobot decodes the frames it needs during training. To change their size or quality, see [Video size and quality settings](./video_encoding_parameters).
 - **`stats.json`** is used to normalize the data before training: policies learn better when every feature has a similar range. Newer datasets also store quantiles there.
 - **`scores/`** (optional) holds values computed for each frame after recording, such as a reward model's progress predictions: one Parquet file per score, so `data/` is never changed. See [Dataset scores](./lerobot-dataset-v3#dataset-scores).
 
@@ -98,15 +99,36 @@ print(frame["action"])                       # 6 joint targets
 print(frame["observation.images.up"].shape)  # torch.Size([3, 480, 640])
 ```
 
-[Use datasets in Python](./lerobot-dataset-v3) shows more: loading several frames at once, training loops and image augmentation.
+[Use datasets in Python](./lerobot-dataset-v3) shows more: loading several frames at once, training loops, and creating a dataset from your own data.
 
 ## Older datasets
 
-This format is version 3.0, used since LeRobot 0.4. A dataset in the older version 2.1 must be converted first: see [Migrate v2.1 to v3.0](./lerobot-dataset-v3#migrate-v21--v30).
+This format is version 3.0, used since LeRobot 0.4. The older version 2.1 stored each episode in its own files, instead of many episodes per file. A dataset in version 2.1 must be converted first: see [Migrate v2.1 to v3.0](./lerobot-dataset-v3#migrate-v21--v30).
 
 ## Next steps
 
+**Record**
+
 - **Record your own dataset:** [3. Record a dataset](./record_dataset).
-- **Delete, merge or split episodes:** [Edit, merge and split datasets](./using_dataset_tools).
-- **Convert data from another format:** [Convert other datasets to LeRobot](./porting_datasets_v3).
-- **Train on a large dataset without downloading it:** [Train without downloading the dataset (streaming)](./training_dataset_streaming).
+- **Wait less between episodes while recording:** [Encode video while recording](./streaming_video_encoding).
+- **Make videos smaller or sharper:** [Video size and quality settings](./video_encoding_parameters).
+- **Use data you already have in another format:** [Create a dataset in Python](./lerobot-dataset-v3#create-a-dataset-in-python).
+
+**Check and edit**
+
+- **Watch your episodes and remove the bad ones:** [4. Check your data](./check_dataset).
+- **Delete, merge or split episodes, or re-encode videos:** [Use dataset tools](./using_dataset_tools).
+
+**Annotate**
+
+- **Add subtasks, bounding boxes or other language columns:** [Language columns and recipes](./language_and_recipes).
+- **Describe the steps of each episode automatically:** [Auto-label episodes with a VLM](./annotation_pipeline).
+- **Measure the progress made in each episode:** [Score episodes with a reward model](./reward_scoring).
+
+**Load and store**
+
+- **Load frames in your own code:** [Use datasets in Python](./lerobot-dataset-v3).
+- **Read a large dataset without downloading it:** [Train with dataset streaming](./training_dataset_streaming).
+- **Store a dataset in a format other than Parquet and MP4:** [Store datasets in other formats](./dataset_storage_backends).
+
+When your dataset is ready, [5. Train a policy](./train_policy) on it.

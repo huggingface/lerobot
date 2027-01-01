@@ -218,24 +218,26 @@
     - local: lerobot-dataset-v3
       title: Use datasets in Python
     - local: training_dataset_streaming
-      title: Train without downloading the dataset (streaming)
+      title: Train with dataset streaming
     - local: using_dataset_tools
-      title: Edit, merge and split datasets
-    - local: porting_datasets_v3
-      title: Convert other datasets to LeRobot
+      title: Use dataset tools
     - local: video_encoding_parameters
-      title: Video size and quality settings
+      title: Video encoding parameters
     - local: streaming_video_encoding
-      title: Encode video while recording
+      title: Encode videos while recording
     - local: language_and_recipes
       title: Add language annotations
     - local: annotation_pipeline
       title: Auto-label episodes with a VLM
     - local: tools
       title: Let a policy call tools
+    - local: dataset_storage_backends
+      title: Store datasets in other formats
     title: Datasets
   - isExpanded: false
     sections:
+    - local: image_transforms
+      title: Augment images during training
     - local: peft_training
       title: Fine-tune large policies on a small GPU (LoRA)
     - local: multi_gpu_training

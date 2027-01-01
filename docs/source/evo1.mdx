@@ -206,6 +206,8 @@ VLM_DIR=$(uv run hf download OpenGVLab/InternVL3-1B-hf \
   --revision=014c0583a0d4bedf29fbe2dbff4f865eb998e171)
 ```
 
+Both stages use image augmentation: see [Augment images during training](./image_transforms).
+
 Stage 1 freezes the VLM and trains the action head for 5,000 steps:
 
 ```bash
