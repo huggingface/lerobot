@@ -121,6 +121,18 @@ def test_playback_times_ns():
 
 
 @pytest.mark.dataset
+def test_playback_times_ns_accepts_non_hf_column_readers() -> None:
+    from types import SimpleNamespace
+
+    class Columns(dict):
+        def select_columns(self, key: str):
+            raise AssertionError("Cannot assume this reader supports HF transforms")
+
+    dataset = SimpleNamespace(hf_dataset=Columns(timestamp=[0.125]))
+    assert fv._playback_times_ns(dataset) == [125_000_000]
+
+
+@pytest.mark.dataset
 def test_playback_times_ns_skips_embedded_images() -> None:
     from types import SimpleNamespace
     from unittest.mock import patch

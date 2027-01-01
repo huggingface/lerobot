@@ -522,13 +522,16 @@ def _playback_times_ns(dataset) -> list[int]:
         # Storage formats without hf_dataset (e.g. Lance) use the fps grid.
         return [int(round(i * 1e9 / dataset.fps)) for i in range(len(dataset))]
 
-    if _datasets_available and _av_available and hasattr(hf_dataset, "select_columns"):
-        # Import lazily so plotting without the dataset extra still works.
-        from lerobot.datasets.io_utils import hf_transform_to_torch
+    if _datasets_available and _av_available:
+        # Keep the dataset extra optional for live visualization.
+        from datasets import Dataset
 
-        # HF decodes entire rows with a transform. Only LeRobot's transform is known to be column-wise.
-        if hf_dataset.format["format_kwargs"].get("transform") is hf_transform_to_torch:
-            hf_dataset = hf_dataset.select_columns("timestamp")
+        if isinstance(hf_dataset, Dataset):
+            from lerobot.datasets.io_utils import hf_transform_to_torch
+
+            # Custom transforms can depend on other columns. LeRobot's default works column by column.
+            if hf_dataset.format["format_kwargs"].get("transform") is hf_transform_to_torch:
+                hf_dataset = hf_dataset.select_columns("timestamp")
     return [int(round(float(t) * 1e9)) for t in hf_dataset["timestamp"]]
 
 
