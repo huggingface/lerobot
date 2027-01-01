@@ -24,6 +24,22 @@ from .utils import format_big_number
 _VALID_REDUCTIONS = ("none", "max", "mean", "sum")
 
 
+def _reduce_device() -> torch.device:
+    """Return the tensor device required by the active distributed backend."""
+    try:
+        backend = str(dist.get_backend()).lower()
+    except ValueError:
+        # Fallback for unit tests that monkeypatch `dist.is_initialized` without a process group.
+        return (
+            torch.device("cuda", torch.cuda.current_device())
+            if torch.cuda.is_available()
+            else torch.device("cpu")
+        )
+    if "nccl" in backend and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
 class AverageMeter:
     """
     Computes and stores the average and current value
@@ -249,19 +265,18 @@ class MetricsTracker:
         if not buckets:
             return
 
-        device = (
-            torch.device("cuda", torch.cuda.current_device())
-            if torch.cuda.is_available()
-            else torch.device("cpu")
-        )
+        device = _reduce_device()
+        # Use SUM + division by world_size for "mean" because Gloo does not support ReduceOp.AVG.
         reduce_ops = {
-            "mean": dist.ReduceOp.AVG,
+            "mean": dist.ReduceOp.SUM,
             "sum": dist.ReduceOp.SUM,
             "max": dist.ReduceOp.MAX,
         }
         for reduction, names in buckets.items():
             tensor = torch.tensor([self.metrics[n].avg for n in names], dtype=torch.float32, device=device)
             dist.all_reduce(tensor, op=reduce_ops[reduction])
+            if reduction == "mean":
+                tensor.div_(world_size)
             for name, value in zip(names, tensor.tolist(), strict=True):
                 meter = self.metrics[name]
                 # Preserve avg == sum / count so a later .update() on this meter accumulates
