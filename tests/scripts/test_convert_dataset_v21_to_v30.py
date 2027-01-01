@@ -36,15 +36,24 @@ from lerobot.scripts.convert_dataset_v21_to_v30 import concat_data_files  # noqa
 pytestmark = pytest.mark.dataset
 
 
+def _image_bytes(episode_index, frame_index):
+    """A distinct PNG per (episode, frame), so swapped/dropped frames are visible."""
+    buffer = BytesIO()
+    color = (10 + episode_index * 100, 20 + frame_index * 100, 30)
+    Image.new("RGB", (4 + frame_index, 4 + episode_index), color=color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 def _write_episode_parquet(path, episode_index, num_frames, image_key=None):
     data = {
         "episode_index": [episode_index] * num_frames,
         "frame_index": list(range(num_frames)),
     }
     if image_key is not None:
-        buffer = BytesIO()
-        Image.new("RGB", (4, 4), color=(episode_index, 0, 0)).save(buffer, format="PNG")
-        data[image_key] = [{"bytes": buffer.getvalue(), "path": None}] * num_frames
+        data[image_key] = [
+            {"bytes": _image_bytes(episode_index, frame_index), "path": None}
+            for frame_index in range(num_frames)
+        ]
     pd.DataFrame(data).to_parquet(path, index=False)
     return path
 
@@ -90,4 +99,9 @@ def test_concat_data_files_with_images_one_row_group_per_episode(tmp_path):
     assert _row_group_sizes(shard) == episode_lengths
     converted = pd.read_parquet(shard)
     assert converted["episode_index"].tolist() == [0, 0, 1]
-    assert all(image["bytes"] for image in converted[image_key])
+    expected_bytes = [
+        _image_bytes(episode_index, frame_index)
+        for episode_index, length in enumerate(episode_lengths)
+        for frame_index in range(length)
+    ]
+    assert [image["bytes"] for image in converted[image_key]] == expected_bytes
