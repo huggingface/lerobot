@@ -20,9 +20,11 @@ import pytest
 
 from lerobot.robots.robot import Robot
 from lerobot.teleoperators.teleoperator import Teleoperator
+from lerobot.utils.errors import DeviceAlreadyConnectedError
 
 
 class FakeRobotContext:
+    is_connected = False
     __enter__ = Robot.__enter__
     __exit__ = Robot.__exit__
 
@@ -35,6 +37,7 @@ class FakeRobotContext:
 
 
 class FakeTeleoperatorContext:
+    is_connected = False
     __enter__ = Teleoperator.__enter__
     __exit__ = Teleoperator.__exit__
 
@@ -94,3 +97,15 @@ def test_context_exit_reports_body_and_cleanup_failures(device_cls):
         raise body_error
 
     assert exc_info.value.exceptions == (body_error, disconnect_error)
+
+
+@pytest.mark.parametrize("device_cls", [FakeRobotContext, FakeTeleoperatorContext])
+def test_context_does_not_take_ownership_of_an_open_connection(device_cls):
+    device = device_cls()
+    device.is_connected = True
+
+    with pytest.raises(DeviceAlreadyConnectedError), device:
+        pytest.fail("entered a context on an open device")
+
+    device.connect.assert_not_called()
+    device.disconnect.assert_not_called()

@@ -17,7 +17,7 @@ import builtins
 import logging
 import contextlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import draccus
 
@@ -27,6 +27,7 @@ from lerobot.motors import (
     MotorsBusBase,
 )
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, TELEOPERATORS
+from lerobot.utils.decorators import check_if_already_connected
 
 from .config import TeleoperatorConfig
 
@@ -65,11 +66,9 @@ class Teleoperator(abc.ABC):
     def __str__(self) -> str:
         return f"{self.id} {self.__class__.__name__}"
 
-    def __enter__(self):
-        """
-        Context manager entry.
-        Automatically connects to the teleoperator. :pymeth:`connect` releases what it acquired if it fails.
-        """
+    @check_if_already_connected
+    def __enter__(self) -> Self:
+        """Open a new connection. Only the context that opens it may close it on exit."""
         self.connect()
         return self
 
@@ -137,11 +136,9 @@ class Teleoperator(abc.ABC):
         """
         Establish communication with the teleoperator and make it ready for use.
 
-        This method is idempotent and all-or-nothing: calling it when the teleoperator is
-        already connected is a no-op, and a failed call releases everything it acquired.
-        Decorate the implementation with :func:`lerobot.utils.lifecycle.idempotent_connect`
-        to get both guarantees; the body then only opens the resources the teleoperator
-        owns, skipping those already connected so a retry can resume a partial connection.
+        A repeated call on a connected device does nothing. Decorate the implementation
+        with :func:`lerobot.utils.lifecycle.idempotent_connect` to attempt rollback on
+        error or interruption. If rollback fails too, both errors propagate together.
 
         Args:
             calibrate (bool): If True, automatically calibrate the teleoperator after connecting if it's not
