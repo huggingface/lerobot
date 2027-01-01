@@ -31,11 +31,25 @@ from torchvision.transforms import InterpolationMode
 from lerobot.utils.constants import (
     DEFAULT_FEATURES,
     IMAGENET_STATS,
+    PAD_DIM,
     PAD_PREFIX_RE,
     PAD_TIME,
 )
 
 logger = logging.getLogger(__name__)
+
+# Statistics of added zeros, with which they stay zero in every normalization mode.
+NEUTRAL_STATS = {
+    "mean": 0.0,
+    "std": 1.0,
+    "min": -1.0,
+    "max": 1.0,
+    "q01": -1.0,
+    "q10": -1.0,
+    "q50": 0.0,
+    "q90": 1.0,
+    "q99": 1.0,
+}
 
 
 @dataclass
@@ -58,6 +72,10 @@ class DatasetTransformStep(draccus.ChoiceRegistry, abc.ABC):
     - A vector ends with the shape of its feature, which is ``(1,)`` for a scalar.
     - A camera ends with ``(C, H, W)``, as uint8 or float. Image augmentation comes before the steps.
     - A feature with a time window has a leading axis and an indicator ``pad.time.{key}``.
+
+    A step that pads a feature marks it in an indicator such as ``pad.dim.{key}``, see ``lerobot.utils.constants``.
+    The marker is there even when this dataset needs no padding, so that the keys of a sample only depend on the
+    configuration. A feature without a marker has no padding.
     """
 
     @abc.abstractmethod
@@ -104,6 +122,11 @@ def map_stats(
                 mapped[low], mapped[high] = bounds.amin(dim=0), bounds.amax(dim=0)
         stats[key] = {**stats[key], **{name: value.numpy() for name, value in mapped.items()}}
     return stats
+
+
+def _marker(dtype: str, *shape: int) -> dict[str, Any]:
+    """The description of a pad marker in the schema."""
+    return {"dtype": dtype, "shape": shape, "names": None}
 
 
 def _dim_names(feature: dict[str, Any]) -> list[str | None] | None:
@@ -206,12 +229,13 @@ class SelectVectorDimsTransformStep(DatasetTransformStep):
         return value[..., self.indices]
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        return {**item, **{key: self._select(item[key]) for key in self.keys}}
+        markers = [f"{PAD_DIM}.{key}" for key in self.keys if f"{PAD_DIM}.{key}" in item]
+        return {**item, **{key: self._select(item[key]) for key in (*self.keys, *markers)}}
 
     def transform_schema(
         self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
     ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
-        features = dict(features)
+        features, indicators = dict(features), dict(indicators)
         for key in self.keys:
             names = _dim_names(features[key])
             features[key] = {
@@ -219,6 +243,8 @@ class SelectVectorDimsTransformStep(DatasetTransformStep):
                 "shape": (*features[key]["shape"][:-1], len(self.indices)),
                 "names": names and [names[i] for i in self.indices],
             }
+            if f"{PAD_DIM}.{key}" in indicators:
+                indicators[f"{PAD_DIM}.{key}"] = _marker("bool", len(self.indices))
         return features, map_stats(stats, self.keys, self._select), indicators
 
 
@@ -227,7 +253,7 @@ class SelectVectorDimsTransformStep(DatasetTransformStep):
 class ConcatVectorsTransformStep(DatasetTransformStep):
     """Concatenate vector features along their last dimension into ``output_key``.
 
-    The output only has statistics when all inputs have them.
+    The output only has statistics when all inputs have them, and ``pad.dim.{output_key}`` when one is padded.
     Inputs with a time window need the same offsets in ``DatasetConfig.delta_indices``. Equal shapes do not
     imply equal time steps.
     """
@@ -238,6 +264,13 @@ class ConcatVectorsTransformStep(DatasetTransformStep):
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
         item = dict(item)
         time_pads = [item.pop(f"{PAD_TIME}.{key}") for key in self.keys if f"{PAD_TIME}.{key}" in item]
+        if any(f"{PAD_DIM}.{key}" in item for key in self.keys):
+            item[f"{PAD_DIM}.{self.output_key}"] = torch.cat(
+                [
+                    item.pop(f"{PAD_DIM}.{key}", torch.zeros(item[key].shape[-1], dtype=torch.bool))
+                    for key in self.keys
+                ]
+            )
         item[self.output_key] = torch.cat([item.pop(key) for key in self.keys], dim=-1)
         if time_pads:
             item[f"{PAD_TIME}.{self.output_key}"] = torch.stack(time_pads).any(dim=0)
@@ -263,6 +296,11 @@ class ConcatVectorsTransformStep(DatasetTransformStep):
         ]
         if time_pads:
             indicators[f"{PAD_TIME}.{self.output_key}"] = time_pads[0]
+        dim_pads = [
+            indicators.pop(f"{PAD_DIM}.{key}") for key in self.keys if f"{PAD_DIM}.{key}" in indicators
+        ]
+        if dim_pads:
+            indicators[f"{PAD_DIM}.{self.output_key}"] = _marker("bool", len(names))
 
         missing = [key for key in self.keys if key not in stats]
         part_stats = [stats.pop(key) for key in self.keys if key in stats]
@@ -361,6 +399,51 @@ class UseImagenetStatsTransformStep(DatasetTransformStep):
             if ft["dtype"] in ("video", "image") and 3 in (ft["shape"][0], ft["shape"][-1])
         ]
         stats = {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
+        return features, stats, indicators
+
+
+@DatasetTransformStep.register_subclass("pad_vectors")
+@dataclass
+class PadVectorsTransformStep(DatasetTransformStep):
+    """Append zeros to vector features until they have ``size`` dimensions.
+
+    ``pad.dim.{key}`` is true for the dimensions that were added.
+    """
+
+    keys: list[str]
+    size: int
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        item = dict(item)
+        for key in self.keys:
+            dim = item[key].shape[-1]
+            is_pad = item.get(f"{PAD_DIM}.{key}", torch.zeros(dim, dtype=torch.bool))
+            item[key] = torch.nn.functional.pad(item[key], (0, self.size - dim))
+            item[f"{PAD_DIM}.{key}"] = torch.nn.functional.pad(is_pad, (0, self.size - dim), value=True)
+        return item
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        features, stats, indicators = dict(features), dict(stats), dict(indicators)
+        for key in self.keys:
+            *leading, dim = features[key]["shape"]
+            if dim > self.size:
+                raise ValueError(f"{key!r} has {dim} dimensions, more than {self.size}.")
+            added = self.size - dim
+            names = _dim_names(features[key])
+            features[key] = {
+                **features[key],
+                "shape": (*leading, self.size),
+                "names": names and names + [None] * added,
+            }
+            indicators[f"{PAD_DIM}.{key}"] = _marker("bool", self.size)
+            if key in stats:
+                padding = {name: np.full((*leading, added), value) for name, value in NEUTRAL_STATS.items()}
+                stats[key] = {
+                    name: np.concatenate([value, padding[name]], axis=-1) if name in padding else value
+                    for name, value in stats[key].items()
+                }
         return features, stats, indicators
 
 

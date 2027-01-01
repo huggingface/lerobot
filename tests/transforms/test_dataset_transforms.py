@@ -17,16 +17,20 @@
 import numpy as np
 import torch
 
+from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
+from lerobot.lerobot_types import TransitionKey
+from lerobot.processor import NormalizerProcessorStep, create_transition
 from lerobot.transforms import (
     ConcatVectorsTransformStep,
     DatasetTransformPipeline,
+    PadVectorsTransformStep,
     RemoveFeaturesTransformStep,
     RenameFeaturesTransformStep,
     RescaleVectorsTransformStep,
     SelectFeaturesTransformStep,
     SelectVectorDimsTransformStep,
 )
-from lerobot.utils.constants import ACTION, OBS_STATE, PAD_TIME
+from lerobot.utils.constants import ACTION, OBS_STATE, PAD_DIM, PAD_TIME
 
 
 def _measure_stats(values: torch.Tensor) -> dict[str, np.ndarray]:
@@ -85,3 +89,40 @@ def test_transform_schema_describes_the_transformed_samples() -> None:
         assert expected["count"] == [steps]
         for name, value in _measure_stats(out[key]).items():
             np.testing.assert_allclose(expected[name], value, atol=1e-6, err_msg=f"{name} of {key}")
+
+
+def test_padding_of_vectors_stays_marked_and_zero() -> None:
+    features = {
+        "arm": {"dtype": "float32", "shape": (2,), "names": ["j0", "j1"]},
+        "hand": {"dtype": "float32", "shape": (1,), "names": ["open"]},
+    }
+    # No value is 0, so that every 0 is padding.
+    item = {"arm": torch.tensor([3.0, 4.0]), "hand": torch.tensor(5.0)}
+    values = torch.linspace(0, 1, 100)[:, None]
+    stats = {key: _measure_stats(values.expand(-1, *ft["shape"])) for key, ft in features.items()}
+    pipeline = DatasetTransformPipeline(
+        [
+            PadVectorsTransformStep(keys=["arm"], size=3),
+            ConcatVectorsTransformStep(keys=["arm", "hand"], output_key=ACTION),
+            SelectVectorDimsTransformStep(keys=[ACTION], indices=[2, 3, 0, 1]),
+            PadVectorsTransformStep(keys=[ACTION], size=6),
+        ]
+    )
+    new_features, new_stats, new_indicators = pipeline.transform_schema(features, stats, {})
+    out = pipeline(item)
+
+    is_pad = out[f"{PAD_DIM}.{ACTION}"]
+    assert out[ACTION].tolist() == [0, 5, 3, 4, 0, 0]
+    assert is_pad.equal(out[ACTION] == 0)
+    assert new_features == {
+        ACTION: {"dtype": "float32", "shape": (6,), "names": [None, "open", "j0", "j1", None, None]}
+    }
+    assert new_indicators == {f"{PAD_DIM}.{ACTION}": {"dtype": "bool", "shape": (6,), "names": None}}
+    for mode in NormalizationMode:
+        normalizer = NormalizerProcessorStep(
+            features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(6,))},
+            norm_map={FeatureType.ACTION: mode},
+            stats=new_stats,
+        )
+        normalized = normalizer(create_transition(action=out[ACTION][None]))[TransitionKey.ACTION][0]
+        assert is_pad.equal(normalized == 0), mode

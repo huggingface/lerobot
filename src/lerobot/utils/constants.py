@@ -35,8 +35,9 @@ OBS_LANGUAGE_SUBTASK = OBS_STR + ".subtask"
 OBS_LANGUAGE_SUBTASK_TOKENS = OBS_LANGUAGE_SUBTASK + ".tokens"
 OBS_LANGUAGE_SUBTASK_ATTENTION_MASK = OBS_LANGUAGE_SUBTASK + ".attention_mask"
 
-PAD_TIME = "pad.time"
-# Prefix of a pad marker, which is named ``pad.{kind}.{key}`` after the feature ``key`` that it describes.
+# A pad marker is named ``pad.{kind}.{key}`` after the feature ``key`` that it describes.
+PAD_TIME = "pad.time"  # which time steps are padding, bool (T,)
+PAD_DIM = "pad.dim"  # which dimensions are padding, bool (D,)
 PAD_PREFIX_RE = re.compile(r"^pad\.[a-z]+\.")
 
 ACTION = "action"
