@@ -33,6 +33,7 @@ from lerobot.utils.constants import (
     IMAGENET_STATS,
     PAD_DIM,
     PAD_PREFIX_RE,
+    PAD_SIZE,
     PAD_TIME,
 )
 
@@ -358,7 +359,7 @@ class RescaleVectorsTransformStep(DatasetTransformStep):
 class ResizeImagesTransformStep(DatasetTransformStep):
     """Resize cameras to ``size`` = (height, width).
 
-    The policy or its processor has to resize the images at deployment.
+    The policy or its processor has to resize the images at deployment. Use ``pad_images`` after this step.
     """
 
     keys: list[str]
@@ -372,6 +373,8 @@ class ResizeImagesTransformStep(DatasetTransformStep):
     def transform_schema(
         self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
     ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        if padded := [key for key in self.keys if f"{PAD_SIZE}.{key}" in indicators]:
+            raise ValueError(f"Resize {padded} before `pad_images`, which marks the size of the image.")
         features = dict(features)
         for key in self.keys:
             names, shape = features[key].get("names"), features[key]["shape"]
@@ -444,6 +447,42 @@ class PadVectorsTransformStep(DatasetTransformStep):
                     name: np.concatenate([value, padding[name]], axis=-1) if name in padding else value
                     for name, value in stats[key].items()
                 }
+        return features, stats, indicators
+
+
+@DatasetTransformStep.register_subclass("pad_images")
+@dataclass
+class PadImagesTransformStep(DatasetTransformStep):
+    """Put cameras in the top left corner of a black image of ``size`` = (height, width).
+
+    ``pad.size.{key}`` is the height and width of the image without the padding.
+    """
+
+    keys: list[str]
+    size: tuple[int, int]
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        item = dict(item)
+        for key in self.keys:
+            height, width = item[key].shape[-2:]
+            padding = (0, self.size[1] - width, 0, self.size[0] - height)  # left, right, top, bottom
+            item[key] = torch.nn.functional.pad(item[key], padding)
+            item.setdefault(f"{PAD_SIZE}.{key}", torch.tensor([height, width]))
+        return item
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        features, indicators = dict(features), dict(indicators)
+        for key in self.keys:
+            names, shape = features[key].get("names"), features[key]["shape"]
+            channels_first = names and names[0] in ("channel", "channels")
+            height, width = shape[1:] if channels_first else shape[:2]
+            if height > self.size[0] or width > self.size[1]:
+                raise ValueError(f"The images of {key!r} are {(height, width)}, larger than {self.size}.")
+            shape = (shape[0], *self.size) if channels_first else (*self.size, shape[2])
+            features[key] = {**features[key], "shape": shape}
+            indicators[f"{PAD_SIZE}.{key}"] = _marker("int64", 2)
         return features, stats, indicators
 
 

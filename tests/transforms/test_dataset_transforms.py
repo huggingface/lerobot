@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import numpy as np
+import pytest
 import torch
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
@@ -23,14 +24,17 @@ from lerobot.processor import NormalizerProcessorStep, create_transition
 from lerobot.transforms import (
     ConcatVectorsTransformStep,
     DatasetTransformPipeline,
+    PadImagesTransformStep,
     PadVectorsTransformStep,
     RemoveFeaturesTransformStep,
     RenameFeaturesTransformStep,
     RescaleVectorsTransformStep,
+    ResizeImagesTransformStep,
     SelectFeaturesTransformStep,
     SelectVectorDimsTransformStep,
 )
-from lerobot.utils.constants import ACTION, OBS_STATE, PAD_DIM, PAD_TIME
+from lerobot.utils.collate import lerobot_collate_fn
+from lerobot.utils.constants import ACTION, OBS_STATE, PAD_DIM, PAD_SIZE, PAD_TIME
 
 
 def _measure_stats(values: torch.Tensor) -> dict[str, np.ndarray]:
@@ -126,3 +130,35 @@ def test_padding_of_vectors_stays_marked_and_zero() -> None:
         )
         normalized = normalizer(create_transition(action=out[ACTION][None]))[TransitionKey.ACTION][0]
         assert is_pad.equal(normalized == 0), mode
+
+
+def test_padding_makes_two_datasets_fit_in_one_batch() -> None:
+    steps = [
+        PadVectorsTransformStep(keys=[OBS_STATE], size=3),
+        PadImagesTransformStep(keys=["front"], size=(4, 6)),
+    ]
+    samples, schemas = [], []
+    # The first dataset needs no padding. Every value of both is 1, so that a 0 is padding.
+    for dim, height, width in ((3, 4, 6), (2, 3, 5)):
+        features = {
+            OBS_STATE: {"dtype": "float32", "shape": (dim,), "names": None},
+            "front": {
+                "dtype": "video",
+                "shape": (height, width, 3),
+                "names": ["height", "width", "channels"],
+            },
+        }
+        item = {OBS_STATE: torch.ones(dim), "front": torch.ones(3, height, width)}
+        samples.append(DatasetTransformPipeline(steps)(item))
+        schemas.append(DatasetTransformPipeline(steps).transform_schema(features, {}, {}))
+
+    assert schemas[0] == schemas[1]
+    batch = lerobot_collate_fn(samples)
+    assert batch[f"{PAD_DIM}.{OBS_STATE}"].equal(batch[OBS_STATE] == 0)
+    for image, (height, width) in zip(batch["front"], batch[f"{PAD_SIZE}.front"], strict=True):
+        assert image[:, :height, :width].eq(1).all()
+        assert image.sum() == 3 * height * width
+
+    resize = ResizeImagesTransformStep(keys=["front"], size=(2, 3))
+    with pytest.raises(ValueError, match="before `pad_images`"):
+        DatasetTransformPipeline([*steps, resize]).transform_schema(features, {}, {})

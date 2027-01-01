@@ -29,7 +29,7 @@ from lerobot.datasets.streaming_dataset import DEFAULT_STREAMING_SEED, Streaming
 from lerobot.policies import PI05Config, make_policy, make_pre_post_processors
 from lerobot.scripts.lerobot_train import _preprocess_dataset_batch
 from lerobot.transforms import ImageTransformsConfig
-from lerobot.utils.constants import ACTION, IMAGENET_STATS, OBS_STATE
+from lerobot.utils.constants import ACTION, IMAGENET_STATS, OBS_STATE, PAD_DIM, PAD_SIZE
 from tests.fixtures.constants import DUMMY_REPO_ID
 
 pytestmark = pytest.mark.dataset
@@ -343,6 +343,8 @@ def test_policy_trains_on_the_transformed_samples(
         {"type": "remove_features", "keys": ["phone"]},
         {"type": "select_vector_dims", "keys": [OBS_STATE, ACTION], "indices": [5, 0]},
         {"type": "resize_images", "keys": [top], "size": [32, 48]},
+        {"type": "pad_vectors", "keys": [OBS_STATE, ACTION], "size": 3},
+        {"type": "pad_images", "keys": [top], "size": [40, 48]},
         {"type": "use_imagenet_stats"},
     ]
     cfg = draccus.parse(
@@ -365,9 +367,11 @@ def test_policy_trains_on_the_transformed_samples(
     dataset, _ = factory.make_train_eval_datasets(cfg)
     batch = next(iter(torch.utils.data.DataLoader(dataset, batch_size=2, num_workers=num_workers)))
     frame, images = source[int(batch["index"][0])], batch[top]
-    assert batch[OBS_STATE][0].equal(frame["state"][[5, 0]])
-    assert batch[ACTION][0, 0].equal(frame[ACTION][[5, 0]])
-    assert images.shape == (2, 3, 32, 48)
+    assert batch[OBS_STATE][0, :2].equal(frame["state"][[5, 0]])
+    assert batch[ACTION][0, 0, :2].equal(frame[ACTION][[5, 0]])
+    assert batch[f"{PAD_DIM}.{ACTION}"].tolist() == [[False, False, True]] * 2
+    assert images.shape == (2, 3, 40, 48)
+    assert batch[f"{PAD_SIZE}.{top}"].tolist() == [[32, 48]] * 2
     assert "phone" not in batch
     # The schema describes these samples, and the metadata still describes the stored files.
     assert batch.keys() == dataset.schema.features.keys() | dataset.schema.indicators.keys()
