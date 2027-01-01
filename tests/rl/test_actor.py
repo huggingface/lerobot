@@ -212,3 +212,16 @@ def test_interactions_stream():
     for i, message in enumerate(streamed_data):
         deserialized_interaction = bytes_to_python_object(message.data)
         assert deserialized_interaction == test_interactions[i]
+
+
+@skip_if_package_missing("grpcio", "grpc")
+def test_actor_ready_has_deadline():
+    from unittest.mock import Mock
+
+    from lerobot.rl.actor import establish_learner_connection
+    from lerobot.transport import services_pb2
+
+    stub = Mock()
+    stub.Ready.return_value = services_pb2.Empty()
+    assert establish_learner_connection(stub, Event(), attempts=1)
+    stub.Ready.assert_called_once_with(services_pb2.Empty(), timeout=5.0)

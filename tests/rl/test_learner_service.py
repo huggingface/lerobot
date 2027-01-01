@@ -373,3 +373,45 @@ def test_stream_parameters_waits_and_retries_on_empty_queue():
     close_learner_service_stub(channel, server)
 
     assert received_params == [b"param_after_wait", b"param_after_wait_2"]
+
+
+@skip_if_package_missing("grpcio", "grpc")
+def test_cancel_during_parameter_push_wait():
+    from unittest.mock import Mock
+
+    from lerobot.rl.learner_service import LearnerService
+
+    stop, context = Mock(), Mock()
+    stop.is_set.return_value = False
+    context.is_active.return_value = True
+
+    def cancel(delay):
+        assert 0 < delay <= 0.05
+        context.is_active.return_value = False
+
+    stop.wait.side_effect = cancel
+    pending = Queue()
+    pending.put(b"first")
+    service = LearnerService(stop, pending, 4, Queue(), Queue())
+    stream = service.StreamParameters(None, context)
+    assert next(stream).data == b"first"
+    pending.put(b"next")
+    assert list(stream) == []
+    stop.wait.assert_called_once()
+    assert pending.get(timeout=1.0) == b"next"
+
+
+@skip_if_package_missing("grpcio", "grpc")
+def test_cancel_while_dequeuing_parameters():
+    from unittest.mock import Mock
+
+    from lerobot.rl.learner_service import LearnerService
+
+    context = Mock()
+    context.is_active.side_effect = [True, False]
+    pending = Queue()
+    pending.put(b"first")
+    service = LearnerService(Event(), pending, 4, Queue(), Queue())
+    assert list(service.StreamParameters(None, context)) == []
+    assert context.is_active.call_count == 2
+    assert pending.empty()

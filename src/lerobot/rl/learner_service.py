@@ -74,10 +74,11 @@ class LearnerService(_ServicerBase):
 
         last_push_time = 0
 
-        while not self.shutdown_event.is_set():
+        while not self.shutdown_event.is_set() and context.is_active():
             time_since_last_push = time.time() - last_push_time
             if time_since_last_push < self.seconds_between_pushes:
-                self.shutdown_event.wait(self.seconds_between_pushes - time_since_last_push)
+                # Recheck RPC cancellation even during a long push interval.
+                self.shutdown_event.wait(min(0.05, self.seconds_between_pushes - time_since_last_push))
                 # Continue, because we could receive a shutdown event,
                 # and it's checked in the while loop
                 continue
@@ -87,6 +88,8 @@ class LearnerService(_ServicerBase):
                 self.parameters_queue, block=True, timeout=self.queue_get_timeout
             )
 
+            if not context.is_active():
+                break
             if buffer is None:
                 continue
 
