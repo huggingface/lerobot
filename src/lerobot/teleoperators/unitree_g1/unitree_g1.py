@@ -22,9 +22,10 @@ from typing import TYPE_CHECKING, Any
 
 from lerobot.robots.unitree_g1.g1_utils import REMOTE_BUTTONS, REMOTE_KEYS, G1_29_JointArmIndex
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, TELEOPERATORS
+from lerobot.utils.decorators import check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _unitree_sdk_available
-from lerobot.utils.lifecycle import Cleanup, idempotent_connect
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 if TYPE_CHECKING or _unitree_sdk_available:
     from unitree_sdk2py.utils.joystick import Joystick
@@ -115,7 +116,7 @@ class WirelessRemote:
         )
 
 
-class UnitreeG1Teleoperator(Teleoperator):
+class UnitreeG1Teleoperator(Teleoperator, ConfiguredDevice):
     """
     Bimanual exoskeleton arms teleoperator for Unitree G1 arms.
 
@@ -186,9 +187,9 @@ class UnitreeG1Teleoperator(Teleoperator):
 
     @property
     def is_connected(self) -> bool:
-        if not self._arm_control_enabled:
-            return True
-        return self.left_arm.is_connected and self.right_arm.is_connected
+        return self._configured and (
+            not self._arm_control_enabled or (self.left_arm.is_connected and self.right_arm.is_connected)
+        )
 
     @property
     def is_calibrated(self) -> bool:
@@ -198,6 +199,8 @@ class UnitreeG1Teleoperator(Teleoperator):
 
     @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
+        if not self._arm_control_enabled:
+            return
         for arm in (self.left_arm, self.right_arm):
             if not arm.is_connected:
                 arm.connect(calibrate)
@@ -232,6 +235,7 @@ class UnitreeG1Teleoperator(Teleoperator):
     def configure(self) -> None:
         pass
 
+    @check_if_not_connected
     def get_action(self) -> dict[str, float]:
         if not self._arm_control_enabled:
             return self._wireless_state.to_action()
@@ -281,6 +285,7 @@ class UnitreeG1Teleoperator(Teleoperator):
             self._exo_state.rx, self._exo_state.ry = right.x, right.y
             self._exo_state.buttons[_RIGHT_EXO_BUTTON] = int(right.pressed)
 
+    @check_if_not_connected
     def send_feedback(self, feedback: dict[str, Any]) -> None:
         wireless_remote = feedback.get("wireless_remote")
         if wireless_remote is None:
