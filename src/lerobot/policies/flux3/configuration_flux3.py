@@ -412,7 +412,8 @@ class Flux3Config(PreTrainedConfig):
         if self.conditioning != "history":
             return FrameOffsets()
         window = range(1 - self.n_obs_steps, 1)
-        observation = {FeatureType.VISUAL: window, FeatureType.STATE: window, FeatureType.ENV: window}
+        # Only the cameras of the layout: a base package may declare more than a fine-tune reads.
+        observation = dict.fromkeys([*self.camera_order, FeatureType.STATE, FeatureType.ENV], window)
         if self.condition_on_past_actions or self.action_representation == "delta":
             # Command deltas are integrated from the last executed command.
             observation[FeatureType.ACTION] = range(-self.n_obs_steps, 0)
