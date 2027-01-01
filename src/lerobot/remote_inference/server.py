@@ -52,6 +52,7 @@ from lerobot.transport import (
     PresenceEvent,
     ZenohTransport,
 )
+from lerobot.utils.random_utils import set_seed
 
 from .chunk_contract import (
     CHUNK_ALIGNMENT,
@@ -139,6 +140,7 @@ class SessionWorker:
         idle_timeout_s: float = 10.0,
         max_input_chars: int = DEFAULT_MAX_TEXT_INPUT_CHARS,
         max_output_chars: int = DEFAULT_MAX_TEXT_OUTPUT_CHARS,
+        seed: int | None = None,
     ) -> None:
         """Start the single policy worker with bounded command and identity bookkeeping."""
         self.runner = runner
@@ -151,6 +153,7 @@ class SessionWorker:
         self.idle_timeout_s = idle_timeout_s
         self.max_input_chars = max_input_chars
         self.max_output_chars = max_output_chars
+        self.seed = seed
         self.execution_contracts = (
             [CHUNK_ALIGNMENT]
             if ExecutionMode.CHUNK in runner.capabilities.modes
@@ -519,6 +522,8 @@ class SessionWorker:
     def _reset_runner(self, *, full: bool) -> None:
         """A failed reset leaves model state unknown; only a server restart recovers it."""
         try:
+            if full and self.seed is not None:
+                set_seed(self.seed)
             self.runner.reset(full=full)
         except Exception as exc:
             with self._lock:
