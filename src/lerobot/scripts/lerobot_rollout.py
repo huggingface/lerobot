@@ -260,7 +260,7 @@ def rollout(cfg: RolloutConfig):
     ctx = build_rollout_context(cfg, shutdown_event)
 
     session: InteractiveSession | None = None
-    with Cleanup("the rollout", ignore=()) as cleanup:
+    with Cleanup("the rollout") as cleanup:
         try:
             logger.info("Rollout strategy: %s", cfg.strategy.type)
             logger.info(

@@ -73,6 +73,7 @@ from lerobot.teleoperators import Teleoperator, make_teleoperator_from_config
 from lerobot.utils.constants import OBS_STATE
 from lerobot.utils.feature_utils import combine_feature_dicts, hw_to_dataset_features
 from lerobot.utils.import_utils import _peft_available, require_package
+from lerobot.utils.lifecycle import Cleanup
 
 from .configs import RolloutConfig
 from .planner import PlannerConfig, VlmPlanner, training_vocabulary
@@ -320,15 +321,12 @@ def _resolve_robot_processors(
     return ProcessorContext(teleop_action, robot_action, robot_observation)
 
 
-def _disconnect_setup_hardware(robot: Robot, teleop: Teleoperator | None) -> None:
-    """Release each connected device without masking the original setup failure."""
-    for name, resource in (("teleoperator", teleop), ("robot", robot)):
-        try:
-            # A sim robot builds its sim in __init__, so close it even if it never connected.
-            if resource is not None and (resource.is_connected or isinstance(resource, SimRobot)):
-                resource.disconnect()
-        except Exception:
-            logger.exception("Could not close %s after rollout setup failed", name)
+def _disconnect_setup_hardware(cleanup: Cleanup, robot: Robot, teleop: Teleoperator | None) -> None:
+    """Release both devices even if setup only opened part of one."""
+    if teleop is not None:
+        cleanup.disconnect("the teleoperator", teleop)
+    # A simulator owns its environment from construction, before connect().
+    cleanup.disconnect("the robot", robot)
 
 
 def _prepare_rollout_devices(
@@ -378,29 +376,26 @@ def _prepare_rollout_devices(
                 teleop, robot, processors.teleop_action_processor
             )
     except BaseException:
-        _disconnect_setup_hardware(robot, None)
-        raise
+        with Cleanup("rollout preparation") as cleanup:
+            cleanup.disconnect("the robot", robot)
+            raise
     return wrapper, teleop
 
 
 def _connect_rollout_hardware(wrapper: ThreadSafeRobot, teleop: Teleoperator | None) -> HardwareContext:
     """Connect prepared devices and capture the robot's initial position."""
     robot = wrapper.inner
-    try:
-        logger.info("Connecting robot (%s)...", wrapper.robot_type)
-        robot.connect()
-        logger.info("Robot connected: %s", robot.name)
-        initial_obs = wrapper.get_observation()
-        initial_position = {key: value for key, value in initial_obs.items() if key.endswith(".pos")}
-        logger.info("Captured initial robot position (%d keys)", len(initial_position))
-        if teleop is not None:
-            logger.info("Connecting teleoperator (%s)...", teleop.name)
-            teleop.connect()
-            logger.info("Teleoperator connected")
-        return HardwareContext(wrapper, teleop, initial_position)
-    except BaseException:
-        _disconnect_setup_hardware(robot, teleop)
-        raise
+    logger.info("Connecting robot (%s)...", wrapper.robot_type)
+    robot.connect()
+    logger.info("Robot connected: %s", robot.name)
+    initial_obs = wrapper.get_observation()
+    initial_position = {key: value for key, value in initial_obs.items() if key.endswith(".pos")}
+    logger.info("Captured initial robot position (%d keys)", len(initial_position))
+    if teleop is not None:
+        logger.info("Connecting teleoperator (%s)...", teleop.name)
+        teleop.connect()
+        logger.info("Teleoperator connected")
+    return HardwareContext(wrapper, teleop, initial_position)
 
 
 def _aggregate_rollout_features(
@@ -567,7 +562,6 @@ def build_rollout_context(
     robot_wrapper, teleop = _prepare_rollout_devices(cfg, processors=processors)
     robot = robot_wrapper.inner
     dataset: LeRobotDataset | None = None
-    hardware: HardwareContext | None = None
 
     try:
         # Retain position and base-velocity channels for mobile manipulators, plus cameras.
@@ -698,14 +692,12 @@ def build_rollout_context(
             ),
         )
     except BaseException:
-        # Also before connecting: a sim robot holds its simulator from construction.
-        _disconnect_setup_hardware(robot, hardware.teleop if hardware is not None else teleop)
-        if dataset is not None:
-            try:
-                dataset.finalize()
-            except Exception:
-                logger.exception("Could not close dataset after rollout setup failed")
-        raise
+        with Cleanup("local rollout setup") as cleanup:
+            _disconnect_setup_hardware(cleanup, robot, teleop)
+            if dataset is not None:
+                with cleanup.step("the dataset"):
+                    dataset.finalize()
+            raise
 
 
 def _feature_spec(name: str, feature: dict, semantics: str) -> FeatureSpec:
@@ -784,7 +776,9 @@ def build_remote_rollout_context(
     if cfg.policy is not None or cfg.device is not None or cfg.use_torch_compile:
         raise ValueError("Remote rollout does not accept local policy/device/compile configuration")
     client = RemoteClient.connect(config)
-    hardware: HardwareContext | None = None
+    wrapper = None
+    teleop = None
+    dataset = None
     try:
         descriptor = client.descriptor
         task = cfg.dataset.single_task if cfg.dataset else cfg.task
@@ -889,12 +883,12 @@ def build_remote_rollout_context(
             ),
         )
     except BaseException:
-        # Each cleanup is independent; preserve the setup failure even if the
-        # server disappeared or one connected device cannot disconnect.
-        try:
-            client.close()
-        except Exception:
-            logger.exception("Could not close remote client after rollout setup failed")
-        if hardware is not None:
-            _disconnect_setup_hardware(hardware.robot_wrapper.inner, hardware.teleop)
-        raise
+        with Cleanup("remote rollout setup") as cleanup:
+            if wrapper is not None:
+                _disconnect_setup_hardware(cleanup, wrapper.inner, teleop)
+            with cleanup.step("the remote client"):
+                client.close()
+            if dataset is not None:
+                with cleanup.step("the dataset"):
+                    dataset.finalize()
+            raise

@@ -38,6 +38,7 @@ from lerobot.rollout import BaseStrategyConfig, status  # noqa: E402
 from lerobot.rollout.strategies import BaseStrategy  # noqa: E402
 from lerobot.scripts import lerobot_rollout  # noqa: E402
 from lerobot.utils.cycle_timer import CycleTimer  # noqa: E402
+from lerobot.utils.lifecycle import Cleanup  # noqa: E402
 from tests.interactive_helpers import _FakeEngine, _loop_ctx  # noqa: E402
 
 pytestmark = pytest.mark.dataset
@@ -318,7 +319,7 @@ def test_build_rollout_context_uses_resolved_device(
             robot.disconnect()
 
 
-@pytest.mark.parametrize("failure_stage", ["engine", "observation"])
+@pytest.mark.parametrize("failure_stage", ["engine", "observation", "cleanup"])
 def test_local_setup_failure_releases_hardware_and_dataset(monkeypatch, tmp_path, failure_stage):
     import lerobot.rollout.context as rollout_context
     from lerobot.configs.dataset import DatasetRecordConfig
@@ -345,8 +346,13 @@ def test_local_setup_failure_releases_hardware_and_dataset(monkeypatch, tmp_path
             raise failure
         return MagicMock()
 
-    if failure_stage == "observation":
+    if failure_stage != "engine":
         monkeypatch.setattr(robot, "get_observation", MagicMock(side_effect=failure))
+    release = MagicMock(wraps=robot.disconnect)
+    monkeypatch.setattr(robot, "disconnect", release)
+    if failure_stage == "cleanup":
+        close_error = OSError("disconnect failed")
+        release.side_effect = close_error
     monkeypatch.setattr(rollout_context, "_load_pretrained_policy", lambda _: torch.nn.Linear(3, 3))
     monkeypatch.setattr(rollout_context, "make_robot_from_config", lambda _: robot)
     monkeypatch.setattr(rollout_context, "LeRobotDataset", MagicMock(create=MagicMock(return_value=dataset)))
@@ -356,11 +362,17 @@ def test_local_setup_failure_releases_hardware_and_dataset(monkeypatch, tmp_path
         lambda **_: (PolicyProcessorPipeline([]), PolicyProcessorPipeline([])),
     )
     monkeypatch.setattr(rollout_context, "create_inference_engine", make_engine)
-    with pytest.raises(RuntimeError) as raised:
-        rollout_context.build_rollout_context(cfg, threading.Event())
-    assert raised.value is failure
-    assert not robot.is_connected
-    dataset.finalize.assert_called_once()
+    if failure_stage == "cleanup":
+        with pytest.raises(ExceptionGroup) as errors:
+            rollout_context.build_rollout_context(cfg, threading.Event())
+        assert errors.value.exceptions == (failure, close_error)
+    else:
+        with pytest.raises(RuntimeError) as raised:
+            rollout_context.build_rollout_context(cfg, threading.Event())
+        assert raised.value is failure
+        assert not robot.is_connected
+    release.assert_called_once_with()
+    dataset.finalize.assert_called_once_with()
 
 
 def test_load_pretrained_policy_passes_revision(monkeypatch):
@@ -1935,7 +1947,8 @@ def test_rollout_connects_and_cleans_up_mobile_teleoperator(monkeypatch, with_ar
     observation = robot.get_observation()
     action = processors.teleop_action_processor((hw.teleop.get_action(), observation))
     assert set(action) == set(robot.action_features)
-    _disconnect_setup_hardware(robot, hw.teleop)
+    with Cleanup("mobile rollout") as cleanup:
+        _disconnect_setup_hardware(cleanup, robot, hw.teleop)
     assert not robot.is_connected and not base.is_connected
     assert arm is None or not arm.is_connected
 

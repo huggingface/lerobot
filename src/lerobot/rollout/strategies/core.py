@@ -30,11 +30,11 @@ from lerobot.lerobot_types import EnvTransition, PolicyPrediction, RobotObservat
 from lerobot.processor import create_transition, transition_to_robot_action
 from lerobot.robots import start_episode
 from lerobot.teleoperators import Teleoperator
-from lerobot.utils.lifecycle import Cleanup
 from lerobot.utils.action_interpolator import ActionInterpolator
 from lerobot.utils.constants import OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.feature_utils import build_dataset_frame
+from lerobot.utils.lifecycle import Cleanup
 from lerobot.utils.robot_utils import precise_sleep
 from lerobot.utils.visualization_utils import log_visualization_data
 
@@ -293,7 +293,7 @@ class RolloutStrategy(abc.ABC):
             self._interpolator.reset()
         self._cached_obs_processed = None
         robot = wrapper.inner
-        with Cleanup("the rollout hardware", ignore=()) as cleanup:
+        with Cleanup("the rollout hardware") as cleanup:
             # Returning home requires exclusive control. A failed stop must skip motion,
             # and neither a failed status read nor an interrupted move may skip disconnect.
             try:
@@ -404,7 +404,7 @@ class RolloutStrategy(abc.ABC):
 
     def teardown(self, ctx: RolloutContext) -> None:
         """Release hardware before waiting for dataset writes or uploads."""
-        with Cleanup("the rollout strategy", ignore=()) as cleanup:
+        with Cleanup("the rollout strategy") as cleanup:
             with cleanup.step("hardware"):
                 self._teardown_hardware(ctx.hardware, ctx.runtime.cfg.return_to_initial_position)
             with cleanup.step("recording"):
