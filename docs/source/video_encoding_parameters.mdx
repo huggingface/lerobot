@@ -73,7 +73,7 @@ On real sensor data, FFV1 files are about a third of the size of raw depth, and 
 
 #### Optional quantization
 
-Pixel formats with fewer than 16 bits (e.g. `gray12le`) **quantize** depth before encoding: each map is mapped to an integer code (`[0, 4095]` for 12 bits) — logarithmically by default, to match the `1/depth` error profile of depth sensors — and encoded with any codec supporting that format (FFV1, or HEVC Main 12). This is **lossy**: depth outside `[depth_min, depth_max]` is clipped, and holes decode to `depth_min`. A warning is logged whenever quantization runs. On real sensor data, quantized FFV1 files are about 25% smaller than lossless ones, and on clean, simulated depth HEVC produces the smallest files.
+Pixel formats with fewer than 16 bits (e.g. `gray12le`) **quantize** depth before encoding: each map is mapped to an integer code in `[0, 2^bits − 1]` (`[0, 4095]` for `gray12le`, `[0, 1023]` for `gray10le`) — logarithmically by default, to match the `1/depth` error profile of depth sensors — and encoded with any codec supporting that format (FFV1, or HEVC Main 12). This is **lossy**: depth outside `[depth_min, depth_max]` is clipped, and holes decode to `depth_min`. A warning is logged each time a quantized depth video is encoded. On real sensor data, quantized FFV1 files are about 25% smaller than lossless ones, and on clean, simulated depth HEVC produces the smallest files.
 
 <div style="margin:28px 0;padding:14px 0;">
   <div style="margin:0 auto;display:flex;flex-wrap:wrap;justify-content:center;align-items:stretch;gap:6px;font-family:'Source Sans 3',ui-sans-serif,system-ui,sans-serif;font-size:14px;font-weight:600;color:#1B1B1D;">
@@ -106,7 +106,7 @@ Pixel formats with fewer than 16 bits (e.g. `gray12le`) **quantize** depth befor
       <span style="display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:2px;background:#F3E8FF;color:#7E22CE;border-radius:9px;padding:8px 12px;">
         <span>Quantize</span>
         <span style="font-size:11px;font-weight:400;color:#9061C2;white-space:nowrap;">
-          12-bit codes 0–4095
+          codes 0–2^bits − 1
           <br />
           log (default) or linear
         </span>
@@ -117,9 +117,9 @@ Pixel formats with fewer than 16 bits (e.g. `gray12le`) **quantize** depth befor
       <span style="display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:2px;background:#F3E8FF;color:#7E22CE;border-radius:9px;padding:8px 12px;">
         <span>Pack</span>
         <span style="font-size:11px;font-weight:400;color:#9061C2;white-space:nowrap;">
-          into gray12le
+          into gray12le /
           <br />
-          plane
+          gray10le plane
         </span>
       </span>
       <span style="display:flex;align-items:center;font-size:16px;color:#C3CBD9;">
@@ -128,9 +128,9 @@ Pixel formats with fewer than 16 bits (e.g. `gray12le`) **quantize** depth befor
       <span style="display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:2px;background:#F3E8FF;color:#7E22CE;border-radius:9px;padding:8px 12px;">
         <span>Encode</span>
         <span style="font-size:11px;font-weight:400;color:#9061C2;white-space:nowrap;">
-          HEVC
+          FFV1 or
           <br />
-          Main 12
+          HEVC Main 12
         </span>
       </span>
     </div>
@@ -186,7 +186,7 @@ lerobot-record \
 > [!TIP]
 > `depth_min`, `depth_max`, and `shift` are always interpreted in **metres**, regardless of the input depth's unit. Inputs are auto-detected: integer arrays (e.g. `uint16` millimetres straight from a RealSense) are treated as millimetres, floating arrays as metres.
 
-Depth features are flagged with `"is_depth_map": true` in `meta/info.json`, along with their quantizer settings (`video.depth_min`, `video.depth_max`, `video.shift`, `video.use_log`; `null` for 16-bit storage). On load, depth is always decoded back to physical units.
+Depth features are flagged with `"is_depth_map": true` in `meta/info.json`, along with their quantizer settings (`video.depth_min`, `video.depth_max`, `video.shift`, `video.use_log`; `null` for 16-bit storage) and the input unit inferred from the first recorded frame (`depth_unit`: `"mm"` for integer input, `"m"` for floating input). On load, depth is always decoded back to physical units.
 
 Depth recorded as **images** (`dtype: image`) is stored in Parquet as 16-bit PNG for `uint16` depth (lossless, about half the size of raw TIFF) and as TIFF for `float32` depth.
 
@@ -243,18 +243,22 @@ After the first episode of a video stream is encoded, the encoder configuration 
 }
 ```
 
-Two sources contribute to the `info` block:
+The `info` block is filled from these sources:
 
 | Source              | Where it comes from                                   | Fields                                                                                                                  |
 | ------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | **Stream-derived**  | Read back from the encoded MP4 with PyAV.             | `video.height`, `video.width`, `video.codec`, `video.pix_fmt`, `video.fps`, `video.channels`, `is_depth_map`, `audio.*` |
 | **Encoder-derived** | Taken from `RGBEncoderConfig` / `DepthEncoderConfig`. | `video.g`, `video.crf`, `video.preset`, `video.fast_decode`, `video.video_backend`, `video.extra_options`               |
+| **Depth encoder**   | Taken from `DepthEncoderConfig`.                      | `video.depth_min`, `video.depth_max`, `video.shift`, `video.use_log` (`null` for 16-bit storage)                        |
+| **Depth unit**      | First written frame's dtype, unless already set.      | `depth_unit` (`"mm"` for integer, `"m"` for float)                                                                      |
 
 > [!IMPORTANT]
 > This block is populated **once**, from the **first** episode. It assumes every
 > episode in the dataset was encoded with the same `rgb_encoder`. Changing
 > encoder settings partway through a recording is not supported — the
 > `info.json` will only reflect the parameters used for the first episode.
+
+When you **resume** a recording, the encoder settings stored in `info.json` are reused; any encoder you pass must match their `vcodec`, `pix_fmt` and depth settings.
 
 ---
 
@@ -265,4 +269,5 @@ When aggregating datasets with `merge_datasets`, video files are concatenated as
 | Merge rule         | Fields                                                                             | Behaviour                                                                                                                                                 |
 | ------------------ | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Must match**     | `video.codec`, `video.pix_fmt`, `video.height`, `video.width`, `video.fps`         | Stream-derived fields must match across sources, otherwise FFmpeg's concat demuxer fails.                                                                 |
+| **Must match**     | `video.depth_min`, `video.depth_max`, `video.shift`, `video.use_log`, `depth_unit` | Depth features only: these decide how stored codes are decoded back to physical units.                                                                    |
 | **Merged loosely** | `video.g`, `video.crf`, `video.preset`, `video.fast_decode`, `video.extra_options` | Encoder-tuning fields. If every source agrees, the value is kept; if not, it's set to `null` (or `{}` for `video.extra_options`) and a warning is logged. |
