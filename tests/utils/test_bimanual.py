@@ -26,7 +26,7 @@ class FakeArm:
         connected: bool = False,
         calibrated: bool = False,
         connect_error: Exception | None = None,
-        disconnect_error: Exception | None = None,
+        disconnect_error: BaseException | None = None,
         calibrate_error: Exception | None = None,
         configure_error: Exception | None = None,
         acquire_before_connect_error: bool = False,
@@ -210,13 +210,13 @@ def test_disconnect_cleans_up_a_partial_connection():
     assert not device.is_connected
 
 
-def test_disconnect_attempts_both_arms_and_preserves_a_single_error():
-    disconnect_error = OSError("left failed")
+@pytest.mark.parametrize("disconnect_error", [OSError("left failed"), KeyboardInterrupt()])
+def test_disconnect_attempts_both_arms_and_preserves_a_single_error(disconnect_error):
     left = FakeArm(connected=True, disconnect_error=disconnect_error)
     right = FakeArm(connected=True)
     device = FakeBimanual(left, right)
 
-    with pytest.raises(OSError, match="left failed") as exc_info:
+    with pytest.raises(type(disconnect_error)) as exc_info:
         device.disconnect()
 
     assert exc_info.value is disconnect_error

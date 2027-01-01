@@ -25,7 +25,9 @@ from lerobot.utils.lifecycle import Cleanup, idempotent_connect
 class FakeResource:
     """A sub-device honouring the motor bus / camera contract: disconnecting twice raises."""
 
-    def __init__(self, *, connect_error: Exception | None = None, disconnect_error: Exception | None = None):
+    def __init__(
+        self, *, connect_error: BaseException | None = None, disconnect_error: BaseException | None = None
+    ):
         self.is_connected = False
         self.connect_error = connect_error
         self.disconnect_error = disconnect_error
@@ -50,7 +52,7 @@ class FakeResource:
 class FakeDevice:
     def __init__(self, *resources: FakeResource):
         self.resources = list(resources)
-        self.configure_error: Exception | None = None
+        self.configure_error: BaseException | None = None
         self.configure_calls = 0
 
     def __str__(self) -> str:
@@ -102,12 +104,12 @@ def test_connect_resumes_a_partial_connection():
     assert (first.connect_calls, second.connect_calls) == (1, 1)
 
 
-def test_connect_releases_everything_when_the_body_fails():
+@pytest.mark.parametrize("configure_error", [RuntimeError("configuration failed"), KeyboardInterrupt()])
+def test_connect_releases_everything_when_the_body_fails(configure_error):
     device = FakeDevice(FakeResource(), FakeResource())
-    configure_error = RuntimeError("configuration failed")
     device.configure_error = configure_error
 
-    with pytest.raises(RuntimeError, match="configuration failed") as exc_info:
+    with pytest.raises(type(configure_error)) as exc_info:
         device.connect()
 
     assert exc_info.value is configure_error
@@ -115,14 +117,20 @@ def test_connect_releases_everything_when_the_body_fails():
     assert not any(resource.is_connected for resource in device.resources)
 
 
-def test_connect_reports_body_and_rollback_failures_together():
-    connect_error = RuntimeError("second failed")
-    rollback_error = OSError("first stuck")
+@pytest.mark.parametrize(
+    ("connect_error", "rollback_error", "group"),
+    [
+        (RuntimeError("second failed"), OSError("first stuck"), ExceptionGroup),
+        (KeyboardInterrupt(), OSError("first stuck"), BaseExceptionGroup),
+        (RuntimeError("second failed"), SystemExit(), BaseExceptionGroup),
+    ],
+)
+def test_connect_reports_body_and_rollback_failures_together(connect_error, rollback_error, group):
     device = FakeDevice(
         FakeResource(disconnect_error=rollback_error), FakeResource(connect_error=connect_error)
     )
 
-    with pytest.raises(ExceptionGroup) as exc_info:
+    with pytest.raises(group) as exc_info:
         device.connect()
 
     assert exc_info.value.exceptions == (connect_error, rollback_error)
@@ -149,13 +157,13 @@ def test_connect_passes_arguments_through():
     assert seen == [False]
 
 
-def test_cleanup_releases_remaining_resources_after_a_failure():
-    disconnect_error = OSError("first stuck")
+@pytest.mark.parametrize("disconnect_error", [OSError("first stuck"), KeyboardInterrupt()])
+def test_cleanup_releases_remaining_resources_after_a_failure(disconnect_error):
     first, second = FakeResource(disconnect_error=disconnect_error), FakeResource()
     device = FakeDevice(first, second)
     device.connect()
 
-    with pytest.raises(OSError, match="first stuck") as exc_info:
+    with pytest.raises(type(disconnect_error)) as exc_info:
         device.disconnect()
 
     assert exc_info.value is disconnect_error
@@ -200,6 +208,20 @@ def test_cleanup_ignores_the_configured_exceptions_only():
 def test_cleanup_does_not_swallow_errors_raised_outside_a_step():
     with pytest.raises(KeyError), Cleanup("owner"):
         raise KeyError("programming error")
+
+
+def test_cleanup_reports_the_body_error_first_when_a_finally_step_fails():
+    error = OSError("close failed")
+    interrupt = KeyboardInterrupt()
+
+    with pytest.raises(BaseExceptionGroup) as exc_info, Cleanup("owner") as cleanup:
+        try:
+            raise interrupt
+        finally:
+            with cleanup.step("port"):
+                raise error
+
+    assert exc_info.value.exceptions == (interrupt, error)
 
 
 def test_cleanup_logs_only_when_something_was_released(caplog):

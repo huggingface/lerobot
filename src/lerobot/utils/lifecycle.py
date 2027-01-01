@@ -16,8 +16,7 @@
 
 Every device exposes `is_connected`, `connect()` and `disconnect()`. The contract behind them is:
 
-- `connect()` is idempotent and all-or-nothing: calling it on a connected device is a no-op, and a failed
-  call leaves nothing acquired.
+- `connect()` on a connected device is a no-op. On failure it tries to release every acquired resource.
 - `disconnect()` is idempotent and best-effort: it can be called on a device that was never connected or
   is only partially connected, and it releases every resource it can before reporting failures.
 
@@ -37,12 +36,12 @@ logger = logging.getLogger(__name__)
 
 
 def idempotent_connect(connect: Callable[..., None]) -> Callable[..., None]:
-    """Make a `connect()` method idempotent and all-or-nothing.
+    """Skip repeated connections and roll back failed setup, including on interruption.
 
     The decorated method returns immediately when `self.is_connected` is already `True`. Otherwise the body
-    runs, and if it raises, `self.disconnect()` is called so nothing acquired so far stays open, then the
+    runs, and if it raises, `self.disconnect()` is called to release the acquired resources, then the
     original error propagates with a note naming the device. Should that cleanup fail too, both errors are
-    raised together in an `ExceptionGroup`.
+    raised together in a `BaseExceptionGroup` (`ExceptionGroup` for ordinary errors).
 
     The body only has to open what the device owns. Skipping resources that are already connected lets a
     retry resume after an earlier partial failure instead of tripping on an already-open port. It relies on
@@ -75,13 +74,13 @@ def idempotent_connect(connect: Callable[..., None]) -> Callable[..., None]:
             return
         try:
             connect(self, *args, **kwargs)
-        except Exception as connect_error:
+        except BaseException as connect_error:
             connect_error.add_note(f"while connecting {self}")
             try:
                 self.disconnect()
-            except Exception as disconnect_error:
+            except BaseException as disconnect_error:
                 disconnect_error.add_note(f"while rolling back the connection of {self}")
-                raise ExceptionGroup(
+                raise BaseExceptionGroup(
                     f"Failed to connect {self} and to fully roll back",
                     [connect_error, disconnect_error],
                 ) from None
@@ -98,13 +97,14 @@ class Cleanup:
     or records its exception, so one failing resource never prevents the others from being released. A
     `DeviceNotConnectedError` inside a step means the resource was already released and counts as success.
 
-    Leaving the outer `with` block raises a single recorded failure as is, or an `ExceptionGroup` when
-    several steps failed. When at least one step released something and none failed, the release is logged.
+    Leaving the outer `with` block raises a single recorded failure as is, or a `BaseExceptionGroup` when
+    several steps failed. Interrupts propagate after the remaining steps run. An error from the
+    surrounding block is reported first if cleanup also fails.
 
     Args:
         owner (`object`):
             The device being released; its string form names it in error notes and logs.
-        ignore (`tuple[type[BaseException], ...]`, *optional*, defaults to `(DeviceNotConnectedError,)`):
+        ignore (`tuple[type[Exception], ...]`, *optional*, defaults to `(DeviceNotConnectedError,)`):
             Exception types that mean "already released" and are silently accepted inside a step.
 
     Example:
@@ -120,11 +120,11 @@ class Cleanup:
     """
 
     def __init__(
-        self, owner: object, *, ignore: tuple[type[BaseException], ...] = (DeviceNotConnectedError,)
+        self, owner: object, *, ignore: tuple[type[Exception], ...] = (DeviceNotConnectedError,)
     ) -> None:
         self._owner = owner
         self._ignore = ignore
-        self._errors: list[Exception] = []
+        self._errors: list[BaseException] = []
         self._released = 0
 
     @contextmanager
@@ -142,7 +142,7 @@ class Cleanup:
             yield
         except self._ignore:
             return
-        except Exception as exc:
+        except BaseException as exc:
             exc.add_note(f"while releasing {what} of {self._owner}")
             self._errors.append(exc)
             return
@@ -151,14 +151,16 @@ class Cleanup:
     def __enter__(self) -> "Cleanup":
         return self
 
-    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> bool:
+    def __exit__(self, exc_type: Any, exc_value: BaseException | None, traceback: Any) -> bool:
         if exc_value is not None:
-            # A statement outside any step raised: that is a programming error, not a release failure.
-            return False
+            if not self._errors:
+                return False
+            # Keep the original operation error first when a finally block also failed.
+            self._errors.insert(0, exc_value)
         if len(self._errors) == 1:
             raise self._errors[0]
         if self._errors:
-            raise ExceptionGroup(f"Failed to disconnect {self._owner}", self._errors)
+            raise BaseExceptionGroup(f"Failed to disconnect {self._owner}", self._errors) from None
         if self._released:
             logger.info(f"{self._owner} disconnected.")
         return False
