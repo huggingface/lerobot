@@ -35,11 +35,11 @@ from lerobot.configs import (
     DEPTH_QMAX,
     infer_depth_unit,
 )
+from lerobot.utils.constants import MM_PER_METRE
 
 from .image_writer import squeeze_single_channel
 from .pyav_utils import write_u16_plane
 
-MM_PER_METRE = 1000.0
 _UINT16_MAX = 65535
 
 

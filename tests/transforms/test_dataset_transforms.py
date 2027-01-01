@@ -15,10 +15,12 @@
 # limitations under the License.
 
 import numpy as np
+import pytest
 import torch
 
 from lerobot.transforms import (
     ConcatVectorsTransformStep,
+    ConvertDepthUnitTransformStep,
     DatasetTransformPipeline,
     RemoveFeaturesTransformStep,
     RenameFeaturesTransformStep,
@@ -81,3 +83,26 @@ def test_transform_schema_describes_the_transformed_samples() -> None:
         assert expected["count"] == [steps]
         for name, value in _measure_stats(out[key]).items():
             np.testing.assert_allclose(expected[name], value, atol=1e-6, err_msg=f"{name} of {key}")
+
+
+@pytest.mark.parametrize(
+    ("recorded_unit", "to_unit", "expected"), [("m", "mm", 1500.0), ("mm", "m", 0.0015), (None, "m", 0.0015)]
+)
+def test_convert_depth_unit_covers_frames_features_and_stats(recorded_unit, to_unit, expected) -> None:
+    key = "observation.images.depth"
+    features = {key: {"dtype": "image", "shape": (1, 1, 1), "names": None}}
+    features[key]["info"] = {"is_depth_map": True, "depth_unit": recorded_unit}
+    stats = {key: {"mean": np.array([1.5]), "count": np.array([4])}}
+    step = ConvertDepthUnitTransformStep(keys=[key], to_unit=to_unit)
+    pipeline = DatasetTransformPipeline([step])
+
+    new_features, new_stats = pipeline.transform_schema(features, stats)
+
+    assert pipeline({key: torch.full((1, 1, 1), 1.5)})[key].item() == pytest.approx(expected)
+    assert new_features[key]["info"] == {"is_depth_map": True, "depth_unit": to_unit}
+    assert new_stats[key]["mean"].item() == pytest.approx(expected)
+    assert new_stats[key]["count"].item() == 4
+    with pytest.raises(ValueError, match="already in"):
+        DatasetTransformPipeline([step, step]).transform_schema(features, stats)
+    with pytest.raises(ValueError, match="to_unit must be"):
+        ConvertDepthUnitTransformStep(keys=[key], to_unit="cm")

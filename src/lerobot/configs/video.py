@@ -24,6 +24,7 @@ from typing import Any, ClassVar, Self
 
 import numpy as np
 
+from lerobot.utils.constants import DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT
 from lerobot.utils.import_utils import require_package
 
 logger = logging.getLogger(__name__)
@@ -64,10 +65,6 @@ DEFAULT_DEPTH_MAX: float = 10.0
 DEFAULT_DEPTH_SHIFT: float = 3.5
 DEFAULT_DEPTH_USE_LOG: bool = True
 DEFAULT_DEPTH_PIX_FMT: str = "gray12le"
-
-DEPTH_METER_UNIT: str = "m"
-DEPTH_MILLIMETER_UNIT: str = "mm"
-DEFAULT_DEPTH_UNIT: str = DEPTH_MILLIMETER_UNIT
 
 
 def infer_depth_unit(dtype: np.dtype | type) -> str:
