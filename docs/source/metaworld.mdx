@@ -109,6 +109,10 @@ lerobot-eval \
 
 For reproducible benchmarking, use **10 episodes per task**. For the full MT50 suite this gives 500 total episodes. If you care about generalization, run on the full MT50 — it is intentionally challenging and reveals strengths/weaknesses better than a few narrow tasks.
 
+### Interpreting `pick-place-v3` success
+
+For `pick-place-v3`, Meta-World sets `info["success"]` when the object's position is within 7 cm of the goal. LeRobot exposes this as `info["is_success"]` and ends the episode at that point. This standard task metric does not check whether the object was released or whether a failed grasp was followed by a regrasp. To evaluate those behaviors, log them separately and define an additional success criterion alongside `is_success`.
+
 ## Training
 
 ### Example training command
