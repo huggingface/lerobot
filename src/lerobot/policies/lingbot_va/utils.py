@@ -484,9 +484,11 @@ class WanRotaryPosEmbed(nn.Module):
         self.w_dim = self.attention_head_dim // 3
 
         f_freqs_base, h_freqs_base, w_freqs_base = self._precompute_freqs_base()
-        self.f_freqs_base = f_freqs_base
-        self.h_freqs_base = h_freqs_base
-        self.w_freqs_base = w_freqs_base
+        self.f_end = self.f_dim // 2
+        self.h_end = self.f_end + self.h_dim // 2
+        self.register_buffer(
+            "freqs_base", torch.cat([f_freqs_base, h_freqs_base, w_freqs_base], dim=0), persistent=False
+        )
 
     def _precompute_freqs_base(self):
         f_freqs_base = 1.0 / (
@@ -502,11 +504,14 @@ class WanRotaryPosEmbed(nn.Module):
 
     def forward(self, grid_ids):
         with torch.no_grad():
-            f_freqs = grid_ids[:, 0, :].unsqueeze(-1) * self.f_freqs_base.to(grid_ids.device)
-            h_freqs = grid_ids[:, 1, :].unsqueeze(-1) * self.h_freqs_base.to(grid_ids.device)
-            w_freqs = grid_ids[:, 2, :].unsqueeze(-1) * self.w_freqs_base.to(grid_ids.device)
+            freqs_base = self.freqs_base
+            if freqs_base.device != grid_ids.device:
+                freqs_base = freqs_base.to(grid_ids.device)
+            f_freqs = grid_ids[:, 0, :].unsqueeze(-1) * freqs_base[: self.f_end]
+            h_freqs = grid_ids[:, 1, :].unsqueeze(-1) * freqs_base[self.f_end : self.h_end]
+            w_freqs = grid_ids[:, 2, :].unsqueeze(-1) * freqs_base[self.h_end :]
             freqs = torch.cat([f_freqs, h_freqs, w_freqs], dim=-1).float()
-            freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
+            freqs_cis = torch.complex(freqs.cos(), freqs.sin())
 
         return freqs_cis
 
@@ -594,7 +599,7 @@ class WanAttention(nn.Module):
 
             mask[to_free] = False
             ids[to_free] = -1
-            free = (~mask).nonzero(as_tuple=False).squeeze(-1)
+            free = torch.cat([free, to_free])
 
         if free.numel() < key_size:
             raise RuntimeError(f"KV cache exhausted: need {key_size} free slots, have {free.numel()}.")
@@ -625,7 +630,10 @@ class WanAttention(nn.Module):
         return slots
 
     def restore_cache(self, cache_name, slots):
-        self.attn_caches[cache_name]["mask"][slots] = False
+        cache = self.attn_caches[cache_name]
+        cache["mask"][slots] = False
+        cache["id"][slots] = -1
+        cache["is_pred"][slots] = False
 
     def forward(self, q, k, v, rotary_emb, update_cache=0, cache_name="pos"):
         kv_cache = (
@@ -642,30 +650,49 @@ class WanAttention(nn.Module):
         key = key.unflatten(2, (self.heads, -1))
         value = value.unflatten(2, (self.heads, -1))
         if rotary_emb is not None:
+            rope_real_dtype = torch.float64 if rotary_emb.dtype == torch.complex128 else torch.float32
 
             def apply_rotary_emb(x, freqs):
                 x_out = torch.view_as_complex(
-                    x.to(torch.float64).reshape(x.shape[0], x.shape[1], x.shape[2], -1, 2)
+                    x.to(rope_real_dtype).reshape(x.shape[0], x.shape[1], x.shape[2], -1, 2)
                 )
                 x_out = torch.view_as_real(x_out * freqs).flatten(3)
                 return x_out.to(x.dtype)
 
             query = apply_rotary_emb(query, rotary_emb)
             key = apply_rotary_emb(key, rotary_emb)
-        slots = None
         if kv_cache is not None and kv_cache["k"] is not None:
-            slots = self.update_cache(cache_name, key, value, is_pred=(update_cache == 1))
-            key_pool = self.attn_caches[cache_name]["k"]
-            value_pool = self.attn_caches[cache_name]["v"]
-            mask = self.attn_caches[cache_name]["mask"]
-            valid = mask.nonzero(as_tuple=False).squeeze(-1)
-            key = key_pool[:, valid]
-            value = value_pool[:, valid]
+            if update_cache == 0:
+                valid = kv_cache["mask"].nonzero(as_tuple=False).squeeze(-1)
+                n_valid = valid.numel()
+                if n_valid > 0:
+                    if n_valid == kv_cache["k"].shape[1]:
+                        key_full = torch.empty(
+                            (key.shape[0], n_valid + key.shape[1], *key.shape[2:]),
+                            device=key.device,
+                            dtype=key.dtype,
+                        )
+                        value_full = torch.empty(
+                            (value.shape[0], n_valid + value.shape[1], *value.shape[2:]),
+                            device=value.device,
+                            dtype=value.dtype,
+                        )
+                        key_full[:, :n_valid].copy_(kv_cache["k"])
+                        value_full[:, :n_valid].copy_(kv_cache["v"])
+                        key_full[:, n_valid:].copy_(key)
+                        value_full[:, n_valid:].copy_(value)
+                        key, value = key_full, value_full
+                    else:
+                        key = torch.cat([kv_cache["k"][:, valid], key], dim=1)
+                        value = torch.cat([kv_cache["v"][:, valid], value], dim=1)
+            else:
+                self.update_cache(cache_name, key, value, is_pred=(update_cache == 1))
+                valid = kv_cache["mask"].nonzero(as_tuple=False).squeeze(-1)
+                if valid.numel() > key.shape[1]:
+                    key = kv_cache["k"][:, valid]
+                    value = kv_cache["v"][:, valid]
 
         hidden_states = self.attn_op(query, key, value)
-
-        if update_cache == 0 and kv_cache is not None and kv_cache["k"] is not None:
-            self.restore_cache(cache_name, slots)
 
         hidden_states = hidden_states.flatten(2, 3)
         hidden_states = hidden_states.type_as(query)
@@ -736,15 +763,9 @@ class WanTransformerBlock(nn.Module):
         self, hidden_states, encoder_hidden_states, temb, rotary_emb, update_cache=0, cache_name="pos"
     ) -> torch.Tensor:
         temb_scale_shift_table = self.scale_shift_table[None] + temb.float()
-        shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = rearrange(
-            temb_scale_shift_table, "b l n c -> b n l c"
-        ).chunk(6, dim=1)
-        shift_msa = shift_msa.squeeze(1)
-        scale_msa = scale_msa.squeeze(1)
-        gate_msa = gate_msa.squeeze(1)
-        c_shift_msa = c_shift_msa.squeeze(1)
-        c_scale_msa = c_scale_msa.squeeze(1)
-        c_gate_msa = c_gate_msa.squeeze(1)
+        shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = temb_scale_shift_table.unbind(
+            dim=2
+        )
         # 1. Self-attention
         norm_hidden_states = (self.norm1(hidden_states.float()) * (1.0 + scale_msa) + shift_msa).type_as(
             hidden_states
@@ -1028,9 +1049,9 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                 hidden_states, text_hidden_states, timestep_proj, rotary_emb, update_cache=False
             )
         temb_scale_shift_table = self.scale_shift_table[None] + temb[:, :, None, ...]
-        shift, scale = rearrange(temb_scale_shift_table, "b l n c -> b n l c").chunk(2, dim=1)
-        shift = shift.to(hidden_states.device).squeeze(1)
-        scale = scale.to(hidden_states.device).squeeze(1)
+        shift, scale = temb_scale_shift_table.unbind(dim=2)
+        shift = shift.to(hidden_states.device)
+        scale = scale.to(hidden_states.device)
         hidden_states = (self.norm_out(hidden_states.float()) * (1.0 + scale) + shift).type_as(hidden_states)
         latent_hidden_states, _, action_hidden_states, _, _ = torch.split(hidden_states, split_list, dim=1)
         latent_hidden_states = self.proj_out(latent_hidden_states)
@@ -1086,9 +1107,9 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                 cache_name=cache_name,
             )
         temb_scale_shift_table = self.scale_shift_table[None] + temb[:, :, None, ...]
-        shift, scale = rearrange(temb_scale_shift_table, "b l n c -> b n l c").chunk(2, dim=1)
-        shift = shift.to(latent_hidden_states.device).squeeze(1)
-        scale = scale.to(latent_hidden_states.device).squeeze(1)
+        shift, scale = temb_scale_shift_table.unbind(dim=2)
+        shift = shift.to(latent_hidden_states.device)
+        scale = scale.to(latent_hidden_states.device)
         latent_hidden_states = (self.norm_out(latent_hidden_states.float()) * (1.0 + scale) + shift).type_as(
             latent_hidden_states
         )
