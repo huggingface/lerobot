@@ -106,9 +106,9 @@ def test_history_config_and_indices(rich):
     cfg = rich_task_config() if rich else task_config()
     history = 8 if rich else 1
     assert cfg.window_frames == 32 + history
-    assert cfg.image_observation_delta_indices == list(range(1 - history, 33))
-    assert cfg.state_observation_delta_indices == list(range(1 - history, 1))
-    assert cfg.action_delta_indices == list(range(-history, 32))
+    assert list(cfg.training_sampler.offsets.observation[FeatureType.VISUAL]) == list(range(1 - history, 33))
+    assert list(cfg.training_sampler.offsets.observation[FeatureType.STATE]) == list(range(1 - history, 1))
+    assert list(cfg.training_sampler.offsets.action) == list(range(-history, 32))
     policy = Flux3Policy(cfg)
     assert policy.dit.in_channels["action_cond"] == (12 if rich else 6)
     pre, _ = make_flux3_pre_post_processors(cfg)
@@ -426,12 +426,11 @@ def test_actual_trainer_peft_ema_checkpoint_and_resume(tmp_path):
 
     loader_config = config(cfg, 4)
     loader_config.max_eval_samples = 3
-    loaded_dataset = LeRobotDataset("test/so101", root=root)
+    loaded_dataset = LeRobotDataset("test/so101", root=root, sampler=cfg.training_sampler)
     _, eval_loader = make_dataloaders(
         loader_config, loaded_dataset, loaded_dataset, 0, SimpleNamespace(device_type="cpu", dp_world_size=1)
     )
-    assert len(eval_loader.dataset) == 3
-    assert [int(eval_loader.dataset[i]["frame_index"]) for i in range(3)] == [1, 2, 3]
+    assert [int(frame) for batch in eval_loader for frame in batch["frame_index"]] == [1, 2, 3]
     train(config(cfg, 4))
     checkpoint = tmp_path / "train/checkpoints/000004"
     train_config = json.loads((checkpoint / "pretrained_model/train_config.json").read_text())

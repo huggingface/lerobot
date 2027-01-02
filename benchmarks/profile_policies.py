@@ -33,15 +33,14 @@ from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError
 from torch.utils.data import default_collate
 
-from lerobot.configs import parser
-from lerobot.configs.parallelism import world_size_from_env
+from lerobot.configs import FeatureType, FrameOffsets, FrameSampler, parser, world_size_from_env
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.datasets import make_dataset
-from lerobot.datasets.compute_stats import RunningQuantileStats
-from lerobot.distributed.factory import make_accelerator
-from lerobot.optim.factory import make_optimizer_and_scheduler
+from lerobot.datasets import RunningQuantileStats, make_dataset
+from lerobot.distributed import make_accelerator
+from lerobot.optim import make_optimizer_and_scheduler
 from lerobot.policies import make_policy, make_pre_post_processors
-from lerobot.processor.rename_processor import rename_batch_keys, rename_stats
+from lerobot.processor import rename_batch_keys, rename_stats
+from lerobot.rl import SACAlgorithm, SACAlgorithmConfig
 from lerobot.scripts.lerobot_train import update_policy
 from lerobot.utils.logging_utils import AverageMeter, MetricsTracker
 from lerobot.utils.random_utils import set_seed
@@ -145,15 +144,17 @@ def current_observation(batch: dict[str, Any], policy_cfg: Any) -> dict[str, Any
     observation = {
         k: v for k, v in batch.items() if k != "action" and not k.startswith(("action_", "pad.time."))
     }
+    sampler = policy_cfg.training_sampler
+    deltas = sampler.offsets if isinstance(sampler, FrameSampler) else FrameOffsets()
     for key, value in observation.items():
         if not key.startswith("observation."):
             continue
-        indices = policy_cfg.observation_delta_indices
-        if key.startswith("observation.image"):
-            indices = getattr(policy_cfg, "image_observation_delta_indices", None) or indices
-        elif key == "observation.state":
-            indices = getattr(policy_cfg, "state_observation_delta_indices", None) or indices
         feature = (getattr(policy_cfg, "input_features", None) or {}).get(key)
+        feature_type = feature.type if feature else None
+        if feature_type is None:
+            feature_type = FeatureType.VISUAL if key.startswith("observation.image") else FeatureType.STATE
+        offsets = deltas.of(key, feature_type)
+        indices = list(offsets) if offsets is not None else None
         feature_rank = len(feature.shape) if feature else (3 if key.startswith("observation.image") else 1)
         # The video reader already squeezes a singleton time window; tabular columns retain it.
         if indices is not None and value.ndim == feature_rank + 2:
@@ -221,9 +222,6 @@ def make_training_step(
 ) -> Callable:
     """Use the ordinary training update, or SAC for the Gaussian actor."""
     if cfg.policy.type == "gaussian_actor":
-        from lerobot.rl.algorithms.sac.configuration_sac import SACAlgorithmConfig
-        from lerobot.rl.algorithms.sac.sac_algorithm import SACAlgorithm
-
         algorithm = SACAlgorithm(policy, SACAlgorithmConfig.from_policy_config(cfg.policy))
         algorithm.make_optimizers_and_scheduler()
         next_indices = [min(i + 1, len(dataset) - 1) for i in range(cfg.batch_size)]

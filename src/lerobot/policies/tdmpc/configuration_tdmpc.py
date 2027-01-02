@@ -16,7 +16,14 @@
 # limitations under the License.
 from dataclasses import dataclass, field
 
-from lerobot.configs import NormalizationMode, PreTrainedConfig
+from lerobot.configs import (
+    FeatureType,
+    FrameOffsets,
+    FrameSampler,
+    NormalizationMode,
+    PreTrainedConfig,
+    TrainingSampler,
+)
 from lerobot.optim import AdamConfig
 
 
@@ -195,13 +202,15 @@ class TDMPCConfig(PreTrainedConfig):
                 raise ValueError(f"Only square images are handled now. Got image shape {image_ft.shape}.")
 
     @property
-    def observation_delta_indices(self) -> list:
-        return list(range(self.horizon + 1))
+    def training_sampler(self) -> TrainingSampler:
+        # The model is trained on rollouts over the planning horizon.
+        observation = {
+            kind: range(self.horizon + 1) for kind in (FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV)
+        }
+        return FrameSampler(
+            FrameOffsets(observation=observation, action=range(self.horizon), reward=range(self.horizon))
+        )
 
     @property
-    def action_delta_indices(self) -> list:
-        return list(range(self.horizon))
-
-    @property
-    def reward_delta_indices(self) -> list[int]:
-        return list(range(self.horizon))
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()

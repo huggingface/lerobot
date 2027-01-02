@@ -20,7 +20,15 @@ Paper: https://arxiv.org/abs/2509.25358
 
 from dataclasses import dataclass, field
 
-from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, RewardModelConfig
+from lerobot.configs import (
+    FeatureType,
+    FrameOffsets,
+    FrameSampler,
+    NormalizationMode,
+    PolicyFeature,
+    RewardModelConfig,
+    TrainingSampler,
+)
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 from lerobot.utils.constants import OBS_IMAGES, OBS_STATE
 
@@ -131,6 +139,8 @@ class SARMConfig(RewardModelConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        if self.n_obs_steps % 2:
+            raise ValueError("SARM needs an even n_obs_steps for equal past and future windows.")
         if self.annotation_mode not in ["single_stage", "dense_only", "dual"]:
             raise ValueError(
                 f"annotation_mode must be 'single_stage', 'dense_only', or 'dual', got {self.annotation_mode}"
@@ -241,8 +251,8 @@ class SARMConfig(RewardModelConfig):
         return self.num_frames
 
     @property
-    def observation_delta_indices(self) -> list[int]:
-        """Bidirectional frame sampling centered on target frame.
+    def frame_offsets(self) -> list[int]:
+        """Bidirectional frame sampling centered on target frame, then rewind placeholders.
 
         Example with n_obs_steps=8, gap=30:
         Before: [-120, -90, -60, -30]  (4 frames)
@@ -258,14 +268,15 @@ class SARMConfig(RewardModelConfig):
 
         # Rewind placeholders
         rewind_deltas = [-self.frame_gap * (i + 1) for i in range(self.max_rewind_steps)]
-
         return obs_deltas + rewind_deltas
 
     @property
-    def action_delta_indices(self) -> None:
-        """SARM is a reward model, not an action policy."""
-        return None
-
-    @property
-    def reward_delta_indices(self) -> None:
-        return None
+    def training_sampler(self) -> TrainingSampler:
+        """Every observation at :attr:`frame_offsets` around each frame."""
+        frames = self.frame_offsets
+        return FrameSampler(
+            FrameOffsets(
+                observation=dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), frames)
+            ),
+            drop_n_last_frames=self.drop_n_last_frames,
+        )

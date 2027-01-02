@@ -23,11 +23,12 @@ Inherit from [`PreTrainedConfig`](https://github.com/huggingface/lerobot/blob/ma
 
 ```python
 # configuration_my_policy.py
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+
 import torch
-from lerobot.configs import PreTrainedConfig
+
+from lerobot.configs import FrameOffsets, FrameSampler, PreTrainedConfig, TrainingSampler
 from lerobot.optim import AdamWConfig
-from lerobot.optim import CosineDecayWithWarmupSchedulerConfig
 
 @PreTrainedConfig.register_subclass("my_policy")
 @dataclass
@@ -74,24 +75,43 @@ class MyPolicyConfig(PreTrainedConfig):
         return None
 
     @property
-    def observation_delta_indices(self) -> list[int] | None:
-        """Relative timestep offsets the dataset loader provides per observation.
-
-        Return `None` for single-frame policies. For temporal policies that consume
-        multiple past or future frames, return a list of offsets, e.g. `[-20, -10, 0, 10]` for
-        3 past frames at stride 10 and 1 future frame at stride 10.
-        """
-        return None
+    def training_sampler(self) -> TrainingSampler:
+        """Read one action chunk starting at each anchor frame."""
+        return FrameSampler(FrameOffsets(action=range(self.horizon)))
 
     @property
-    def action_delta_indices(self) -> list[int]:
-        """Relative timestep offsets for the action chunk the dataset loader returns."""
-        return list(range(self.horizon))
-
-    @property
-    def reward_delta_indices(self) -> None:
-        return None
+    def inference_frame_offsets(self) -> FrameOffsets:
+        """The frames the policy reads at inference: its inputs only, never `action`."""
+        return FrameOffsets()
 ```
+
+`training_sampler` and `inference_frame_offsets` replace `observation_delta_indices`, `action_delta_indices` and `reward_delta_indices` (and the per-modality `image_observation_delta_indices` / `state_observation_delta_indices`). For example `observation_delta_indices = [-1, 0]` with `action_delta_indices = list(range(16))` becomes:
+
+```python
+from lerobot.configs import FeatureType, FrameOffsets, FrameSampler
+
+FrameSampler(
+    FrameOffsets(
+        observation={FeatureType.VISUAL: [-1, 0], FeatureType.STATE: [-1, 0], FeatureType.ENV: [-1, 0]},
+        action=range(16),
+    )
+)
+```
+
+Offsets count frames relative to the sample anchor. At frame 10, `(-10, -5, 0)` reads
+frames 0, 5 and 10. For images, set `observation={FeatureType.VISUAL: (-10, -5, 0)}`.
+Omit a feature to read just its current value. Use `(0,)` to retain a time axis of length one.
+Past commands use `FeatureType.ACTION` inside `observation`. The top-level `action` selects
+training targets. A reward model only needs `training_sampler`.
+
+Pass `sampler=cfg.training_sampler` to `LeRobotDataset` or `StreamingLeRobotDataset`.
+The PyTorch `DataLoader(sampler=...)` controls the order of samples.
+
+The samplers live in `lerobot.configs.sampling`:
+
+- `FrameSampler(offsets, drop_n_first_frames=0, drop_n_last_frames=0)` gives one sample per frame. `drop_n_first_frames` and `drop_n_last_frames` keep the first and last frames of each episode from anchoring a sample, e.g. so that every action window ends inside its episode.
+- `EpisodeSampler(observation_strides={FeatureType.VISUAL: 4}, action_stride=1, starts=(0,))` gives one sample per start: every `stride`-th frame from the start to the end of the episode, for a policy trained over whole episodes. A start before frame 0 shifts the sample, and its positions before the episode repeat the first frame and are flagged in `pad.time.{key}`. Samples of different lengths are padded to the longest of the batch, flagged the same way.
+- To build samples another way, subclass `TrainingSampler` and implement `count(episodes, episode_index)` (how many samples an episode gives per epoch) and `sample(episodes, key)` (the anchor frame and the `FrameOffsets` around it). `episodes` is the dataset's episode metadata, `meta.episodes`: row `i` describes episode `i` (`length`, `tasks`, ...). `key` is a `SampleKey(episode_index, sample_index, epoch)`. Both read metadata only. The training loop shuffles, shards and resumes the samples of any sampler, on every dataset reader.
 
 The string you pass to `@register_subclass` must match `MyPolicy.name` (next section) and is what users supply as `--policy.type` on the CLI. Default to `AdamW` from `lerobot.optim` for `get_optimizer_preset` unless you genuinely need otherwise. `PreTrainedConfig` already declares `dtype: torch.dtype | None`; to give your policy a default precision, redeclare it with a `torch.dtype` value (e.g. `dtype: torch.dtype | None = torch.bfloat16`).
 
