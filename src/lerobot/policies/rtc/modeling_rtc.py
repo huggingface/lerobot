@@ -27,7 +27,7 @@ import math
 import torch
 from torch import Tensor
 
-from lerobot.configs import RTCAttentionSchedule
+from lerobot.configs import RTCAttentionSchedule, RTCGuidanceJacobian
 
 from .configuration_rtc import RTCConfig
 from .debug_tracker import Tracker
@@ -151,12 +151,12 @@ class RTCProcessor:
             Tensor: Guided velocity with the same shape as ``v_t``.
 
         Notes:
-            - If inputs are 2D, a batch dimension is temporarily added and removed at the end.
+            - A 2D input represents a batch of one. Prefix and input batch sizes must match.
             - If ``prev_chunk_left_over`` is shorter than the current chunk length ``T``, it is
               right-padded with zeros to match ``T``.
             - Prefix weights are constructed via ``get_prefix_weights(inference_delay, execution_horizon, T)``
               and broadcast to ``(B, T, A)``.
-            - Guidance correction is computed via autograd using ``x1_t = x_t + time * v_t`` and
+            - Identity uses the error directly. VJP differentiates ``x1_t = x_t - time * v_t`` with
               ``error = (prev_chunk_left_over - x1_t) * weights``.
             - The final guidance weight is clamped by ``max_guidance_weight`` from the config.
 
@@ -186,25 +186,27 @@ class RTCProcessor:
             # Add batch dimension
             prev_chunk_left_over = prev_chunk_left_over.unsqueeze(0)
 
+        batch_size, action_chunk_size, action_dim = x_t.shape
+        prefix_batch, prefix_length, observed_dim = prev_chunk_left_over.shape
+        # Validate before assignment, which would broadcast a single prefix across the batch.
+        if prefix_batch != batch_size:
+            raise ValueError(
+                "The padded previous chunk must be the same size as the input tensor "
+                f"(previous batch size {prefix_batch}, input batch size {batch_size})"
+            )
+        if prefix_length > action_chunk_size or observed_dim > action_dim:
+            raise ValueError("Previous chunk length and action dimension must fit the input tensor")
+
         if execution_horizon is None:
             execution_horizon = self.rtc_config.execution_horizon
+        execution_horizon = min(execution_horizon, prefix_length)
 
-        # If the previous action chunk is to short then it doesn't make sense to use long execution horizon
-        # because there is nothing to merge
-        if execution_horizon > prev_chunk_left_over.shape[1]:
-            execution_horizon = prev_chunk_left_over.shape[1]
-
-        batch_size = x_t.shape[0]
-        action_chunk_size = x_t.shape[1]
-        action_dim = x_t.shape[2]
-
-        if prev_chunk_left_over.shape[1] < action_chunk_size or prev_chunk_left_over.shape[2] < action_dim:
-            padded = torch.zeros(batch_size, action_chunk_size, action_dim).to(x_t.device)
-            padded[:, : prev_chunk_left_over.shape[1], : prev_chunk_left_over.shape[2]] = prev_chunk_left_over
-            prev_chunk_left_over = padded
-
+        # Pass the truncated leftover so observed_dim excludes the model's padded columns.
         if prev_chunk_left_over.shape != x_t.shape:
-            raise ValueError("The padded previous chunk must be the same size as the input tensor")
+            # Preserve the historical default floating dtype for mixed-precision subtraction.
+            padded = torch.zeros(x_t.shape, device=x_t.device)
+            padded[:, :prefix_length, :observed_dim] = prev_chunk_left_over
+            prev_chunk_left_over = padded
 
         weights = (
             self.get_prefix_weights(inference_delay, execution_horizon, action_chunk_size)
@@ -213,14 +215,25 @@ class RTCProcessor:
             .unsqueeze(-1)
         )
 
-        with torch.enable_grad():
+        use_vjp = self.rtc_config.guidance_jacobian == RTCGuidanceJacobian.VJP
+        # Only VJP needs a graph. Identity denoisers may retain intermediate tensors in a KV cache.
+        with torch.set_grad_enabled(use_vjp):
+            x_t.requires_grad_(use_vjp)
             v_t = original_denoise_step_partial(x_t)
-            x_t.requires_grad_(True)
-
             x1_t = x_t - time * v_t  # noqa: N806
+
+        with torch.no_grad():
             err = (prev_chunk_left_over - x1_t) * weights
-            grad_outputs = err.clone().detach()
-            correction = torch.autograd.grad(x1_t, x_t, grad_outputs, retain_graph=False)[0]
+
+        if use_vjp:
+            # Unobserved output columns must not contribute through the denoiser Jacobian.
+            err[..., observed_dim:] = 0
+            (correction,) = torch.autograd.grad(x1_t, x_t, err)
+        else:
+            # J = I. Match the input gradient dtype even when weights promote the error.
+            correction = err.to(x_t.dtype)
+
+        v_t = v_t.detach()
 
         max_guidance_weight = torch.as_tensor(self.rtc_config.max_guidance_weight)
         tau_tensor = torch.as_tensor(tau)

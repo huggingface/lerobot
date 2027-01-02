@@ -28,6 +28,7 @@ from .types import (
     PipelineFeatureType,
     PolicyFeature,
     RTCAttentionSchedule,
+    RTCGuidanceJacobian,
     StreamingSamplingStrategy,
 )
 from .video import (
@@ -65,6 +66,7 @@ __all__ = [
     "PipelineFeatureType",
     "PolicyFeature",
     "RTCAttentionSchedule",
+    "RTCGuidanceJacobian",
     "StreamingSamplingStrategy",
     # Config classes
     "DatasetRecordConfig",
