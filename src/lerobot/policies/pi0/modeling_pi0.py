@@ -46,7 +46,7 @@ else:
 
 
 from lerobot.configs import PreTrainedConfig
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, NOISE, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
 
 from ..common.flow_matching import (
@@ -1062,7 +1062,7 @@ class PI0Policy(PreTrainedPolicy):
         return actions
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict a chunk of actions given environment observations.
 
         `noise` is the starting sample of the denoising loop, shaped

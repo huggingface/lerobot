@@ -25,7 +25,7 @@ from torch import Tensor
 from torch.distributions import MultivariateNormal, TanhTransform, Transform, TransformedDistribution
 
 from lerobot.configs import PolicyFeature
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE
 from lerobot.utils.hub import split_hub_reference
 
@@ -84,7 +84,7 @@ class GaussianActorPolicy(
         return ChunkPolicySpec(prediction_steps=1, execution_steps=1)
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Sample the next action, ``[B, 1, A]``; with discrete actions, the greedy one is appended."""
         observations_features = None
         if self.shared_encoder and self.actor.encoder.has_images:

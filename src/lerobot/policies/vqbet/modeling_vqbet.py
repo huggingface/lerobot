@@ -27,7 +27,7 @@ import torch.nn.functional as F  # noqa: N812
 import torchvision
 from torch import Tensor, nn
 
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
 from ..chunk import ChunkPolicySpec
@@ -113,7 +113,7 @@ class VQBeTPolicy(PreTrainedPolicy):
         return ChunkPolicySpec(prediction_steps=steps, execution_steps=steps)
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict the ``action_chunk_size`` actions that follow the current observation.
 
         Observations come as their ``[B, n_obs_steps, ...]`` window, or as the current frame

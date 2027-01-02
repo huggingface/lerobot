@@ -90,7 +90,7 @@ from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_proces
 from lerobot.processor import (
     PolicyProcessorPipeline,
 )
-from lerobot.utils.constants import ACTION, DONE, OBS_IMAGE, OBS_IMAGES, OBS_STR, REWARD
+from lerobot.utils.constants import ACTION, DONE, OBS_IMAGE, OBS_IMAGES, OBS_STR, PREDICTED_CANVAS, REWARD
 from lerobot.utils.device_utils import get_safe_torch_device
 from lerobot.utils.eval_stats import success_summary
 from lerobot.utils.import_utils import _peft_available, register_third_party_plugins, require_package
@@ -189,7 +189,6 @@ def rollout(
     env_features: dict | None = None,
     recording_repo_id: str | None = None,
     recording_private: bool = False,
-    predicted_latents_callback: Callable[[PreTrainedPolicy], None] | None = None,
     max_episode_steps: int | None = None,
     recording_datasets: list[LeRobotDataset] | None = None,
 ) -> dict:
@@ -221,9 +220,6 @@ def rollout(
             are returned optionally because they typically take more memory to cache. Defaults to False.
         render_callback: Optional rendering callback to be used after the environments are reset, and after
             every step.
-        predicted_latents_callback: Optional callback invoked after every step with the policy
-            itself. World-model policies (e.g. LingBot-VA) stash predicted video latents on
-            ``policy.last_predicted_latents``; this lets the caller concatenate chunks and decode once.
         recording_datasets: Optional pre-created LeRobotDataset instances, one per recorded environment
             worker. Only the first ``len(recording_datasets)`` workers are recorded. When provided, the
             caller owns their lifecycle (finalization/push).
@@ -275,6 +271,7 @@ def rollout(
 
     all_observations = []
     all_actions = []
+    predicted_frames: list[torch.Tensor] = []
     all_rewards = []
     all_successes = []
     all_dones = []
@@ -330,8 +327,6 @@ def rollout(
                     observation_keys=SyncInferenceEngine.observation_keys(observation),
                 )
             action = engine.step(observation, float(step))
-            if predicted_latents_callback is not None:
-                predicted_latents_callback(policy)
 
             action_transition = {ACTION: action}
             action_transition = env_postprocessor(action_transition)
@@ -344,6 +339,9 @@ def rollout(
             # Apply the next action.
             observation, reward, terminated, truncated, info = env.step(action_numpy)
             engine.record_dispatch()
+            if engine.prediction and PREDICTED_CANVAS in engine.prediction:
+                # The preview follows the first environment and only the actions actually played.
+                predicted_frames.append(engine.prediction[PREDICTED_CANVAS][0].clone())
             if render_callback is not None:
                 render_callback(env)
 
@@ -442,6 +440,8 @@ def rollout(
         "success": torch.stack(all_successes, dim=1),
         "done": torch.stack(all_dones, dim=1),
     }
+    if predicted_frames:
+        ret[PREDICTED_CANVAS] = torch.stack(predicted_frames).permute(0, 2, 3, 1)
     metric_names = sorted({key for metrics in all_metrics for key in metrics})
     if metric_names:
         missing = np.zeros(env.num_envs, dtype=np.float32)
@@ -477,7 +477,6 @@ def eval_policy(
     env_features: dict | None = None,
     recording_repo_id: str | None = None,
     recording_private: bool = False,
-    save_predicted_video: bool = False,
     max_episode_steps: int | None = None,
 ) -> dict:
     """
@@ -496,11 +495,6 @@ def eval_policy(
     """
     if max_episodes_rendered > 0 and not videos_dir:
         raise ValueError("If max_episodes_rendered > 0, videos_dir must be provided.")
-
-    # World-model policies (e.g. LingBot-VA) opt into predicted-video saving via their config.
-    save_predicted_video = save_predicted_video or bool(
-        getattr(getattr(policy, "config", None), "save_predicted_video", False)
-    )
 
     if not isinstance(policy, PreTrainedPolicy):
         exc = ValueError(
@@ -528,6 +522,7 @@ def eval_policy(
     all_successes = []
     all_seeds: list[int | None] = []
     episode_metrics: list[dict[str, float]] = []
+    predicted_video_paths: list[str] = []
     threads = []  # for video saving threads
     n_episodes_rendered = 0  # for saving the correct number of videos
 
@@ -545,24 +540,6 @@ def eval_policy(
 
     if max_episodes_rendered > 0:
         video_paths: list[str] = []
-
-    if save_predicted_video:
-        if not videos_dir:
-            raise ValueError("If save_predicted_video is True, videos_dir must be provided.")
-        predicted_video_paths: list[str] = []
-        n_predicted_rendered = 0
-
-    # Collect predicted-video latents across a rollout (world-model policies only). The latents are
-    # concatenated and decoded once after the rollout, matching upstream LingBot-VA's visualization path.
-    def collect_predicted_latents(policy: PreTrainedPolicy):
-        if _peft_available and isinstance(policy, PeftModel):
-            policy = policy.get_base_model()
-        latents = getattr(policy, "last_predicted_latents", None)
-        if latents is not None:
-            pred_latents.append(
-                latents.detach().to("cpu") if hasattr(latents, "detach") else torch.as_tensor(latents).cpu()
-            )
-            policy.last_predicted_latents = None
 
     if return_episode_data:
         episode_data: dict | None = None
@@ -596,9 +573,6 @@ def eval_policy(
             if max_episodes_rendered > 0:
                 ep_frames: list[np.ndarray] = []
 
-            if save_predicted_video:
-                pred_latents: list[torch.Tensor] = []
-
             if start_seed is None:
                 seeds = None
             else:
@@ -619,7 +593,6 @@ def eval_policy(
                 env_features=None,
                 recording_repo_id=None,
                 recording_private=recording_private,
-                predicted_latents_callback=collect_predicted_latents if save_predicted_video else None,
                 max_episode_steps=max_episode_steps,
                 recording_datasets=(
                     recording_datasets[: n_episodes - batch_ix * env.num_envs]
@@ -633,6 +606,12 @@ def eval_policy(
             n_steps = rollout_data["done"].shape[1]
             # Note: this relies on a property of argmax: that it returns the first occurrence as a tiebreaker.
             done_indices = torch.argmax(rollout_data["done"].to(int), dim=1)
+            if videos_dir is not None and PREDICTED_CANVAS in rollout_data:
+                videos_dir.mkdir(parents=True, exist_ok=True)
+                path = videos_dir / f"pred_episode_{batch_ix}.mp4"
+                frames = rollout_data[PREDICTED_CANVAS][: int(done_indices[0]) + 1]
+                write_video(str(path), frames.numpy(), env.unwrapped.metadata["render_fps"])
+                predicted_video_paths.append(str(path))
 
             # Make a mask with shape (batch, n_steps) to mask out rollout data after the first done
             # (batch-element-wise). Note the `done_indices + 1` to make sure to keep the data from the done step.
@@ -703,37 +682,6 @@ def eval_policy(
                     threads.append(thread)
                     n_episodes_rendered += 1
 
-            # Maybe save the policy's predicted (imagined) video for this batch's rollout.
-            if save_predicted_video and len(pred_latents) > 0:
-                predicted_latent = torch.cat(pred_latents, dim=2)
-                decoder = getattr(policy, "decode_predicted_latents", None) or getattr(
-                    policy, "_decode_predicted_video", None
-                )
-                if decoder is None:
-                    raise AttributeError(
-                        "Policy config requested predicted-video saving, but the policy does not expose "
-                        "`decode_predicted_latents` or `_decode_predicted_video`."
-                    )
-                predicted_video = decoder(predicted_latent)
-                if hasattr(predicted_video, "detach"):
-                    predicted_video = predicted_video.detach().to("cpu").numpy()
-                if videos_dir is None:  # already validated above
-                    raise ValueError("If save_predicted_video is True, videos_dir must be provided.")
-                videos_dir.mkdir(parents=True, exist_ok=True)
-                predicted_video_path = videos_dir / f"pred_episode_{n_predicted_rendered}.mp4"
-                predicted_video_paths.append(str(predicted_video_path))
-                thread = threading.Thread(
-                    target=write_video,
-                    args=(
-                        str(predicted_video_path),
-                        predicted_video,
-                        env.unwrapped.metadata["render_fps"],
-                    ),
-                )
-                thread.start()
-                threads.append(thread)
-                n_predicted_rendered += 1
-
             progbar.set_postfix(
                 {"running_success_rate": f"{np.mean(all_successes[:n_episodes]).item() * 100:.1f}%"}
             )
@@ -791,8 +739,7 @@ def eval_policy(
 
     if max_episodes_rendered > 0:
         info["video_paths"] = video_paths
-
-    if save_predicted_video:
+    if predicted_video_paths:
         info["predicted_video_paths"] = predicted_video_paths
 
     policy.train(was_training)
@@ -1106,7 +1053,7 @@ def run_one(
 
     if max_episodes_rendered > 0:
         metrics.setdefault("video_paths", [])
-    metrics.setdefault("predicted_video_paths", [])
+        metrics.setdefault("predicted_video_paths", [])
     return task_group, task_id, metrics
 
 
@@ -1177,9 +1124,8 @@ def eval_policy_all(
         _append("successes", metrics.get("successes"))
         for key in ("video_paths", "predicted_video_paths"):
             paths = metrics.get(key, [])
-            if paths:
-                group_acc[group][key].extend(paths)
-                overall[key].extend(paths)
+            group_acc[group][key].extend(paths)
+            overall[key].extend(paths)
 
     # Choose runner (sequential vs threaded)
     task_runner = partial(

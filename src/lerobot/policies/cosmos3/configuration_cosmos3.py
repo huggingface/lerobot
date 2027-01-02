@@ -33,11 +33,12 @@ from lerobot.configs import (
     FrameOffsets,
     FrameSampler,
     NormalizationMode,
+    PolicyFeature,
     PreTrainedConfig,
     TrainingSampler,
 )
 from lerobot.optim import AdamWConfig, WarmupStableDecaySchedulerConfig
-from lerobot.utils.constants import ACTION
+from lerobot.utils.constants import ACTION, PREDICTED_CANVAS
 from lerobot.utils.import_utils import _transformers_available
 
 if TYPE_CHECKING or _transformers_available:
@@ -79,6 +80,48 @@ TimeDistribution = Literal["uniform", "logitnormal", "waver"]
 SUPPORTED_MODES = ("wam",)
 # Resolution tiers and the largest shorter side of each (native `get_vision_data_resolution`).
 RESOLUTION_TIER_LIMITS = (("256", 256), ("480", 640), ("720", 960))
+
+
+# Video canvases of every resolution tier by aspect ratio, (width, height) (native `VIDEO_RES_SIZE_INFO`).
+VIDEO_CANVAS_SIZES: dict[str, dict[str, tuple[int, int]]] = {
+    "256": {"1,1": (256, 256), "4,3": (320, 256), "3,4": (256, 320), "16,9": (320, 192), "9,16": (192, 320)},
+    "480": {
+        "1,1": (640, 640),
+        "4,3": (736, 544),
+        "3,4": (544, 736),
+        "16,9": (832, 480),
+        "9,16": (480, 832),
+        "2,3": (512, 768),
+    },
+    "720": {
+        "1,1": (960, 960),
+        "4,3": (1104, 832),
+        "3,4": (832, 1104),
+        "16,9": (1280, 720),
+        "9,16": (720, 1280),
+    },
+}
+
+
+def canvas_size(height: int, width: int) -> tuple[int, int]:
+    """Height and width of the canvas of the resolution tier of a `height` x `width` frame."""
+    shorter_side = min(height, width)
+    tiers = [tier for tier, limit in RESOLUTION_TIER_LIMITS if shorter_side <= limit]
+    if not tiers:
+        raise ValueError(
+            f"Unsupported {height}x{width} canvas, the shorter side exceeds {RESOLUTION_TIER_LIMITS[-1][1]}."
+        )
+    # The first aspect ratio wins a tie.
+    sizes = VIDEO_CANVAS_SIZES[tiers[0]].values()
+    return min(sizes, key=lambda size: abs(height / width - size[1] / size[0]))[::-1]
+
+
+def canvas_layout(height: int, width: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return canvas and unpadded content sizes as (height, width)."""
+    canvas_h, canvas_w = canvas_size(height, width)
+    scale = min(canvas_w / width, canvas_h / height, 1.0)
+    content_h, content_w = int(scale * height + 0.5), int(scale * width + 0.5)
+    return (canvas_h, canvas_w), (content_h, content_w)
 
 
 @strict
@@ -416,7 +459,7 @@ class Cosmos3Config(PreTrainedConfig):
     guidance_interval: tuple[float, float] | None = None
     sampling_shift: float = 5.0  # Shift of the sampling noise levels
     sampler: Literal["unipc", "edm"] = "unipc"  # Solver of the flow ODE, EDM is not implemented yet
-    # Keep the predicted video latents of every chunk for lerobot-eval to decode and save.
+    # Decode the predicted canvas and include its frames in the policy output.
     save_predicted_video: bool = False
 
     # Data layout, has to match the training data. `fps` and `view_size` left at None are taken from the
@@ -534,6 +577,23 @@ class Cosmos3Config(PreTrainedConfig):
                 "use_state puts observation.state in front of the actions as a row of the action layout, it needs "
                 f"the shape of the action {action_shape}, got {None if state is None else state.shape}."
             )
+
+    @property
+    def prediction_features(self) -> dict[str, PolicyFeature]:
+        """Dimensions of the decoded, unpadded multi-camera canvas."""
+        if not self.save_predicted_video:
+            return {}
+        if self.view_size is None:
+            raise ValueError("Validate camera features before requesting predicted video.")
+        height, width = self.view_size
+        if len(self.image_features) == 2:
+            width *= 2
+        elif len(self.image_features) == 3:
+            height += height // 2
+        _, (height, width) = canvas_layout(height, width)
+        stride = self.vae.scale_factor_spatial or 1
+        shape = (3, height // stride * stride, width // stride * stride)
+        return {PREDICTED_CANVAS: PolicyFeature(type=FeatureType.VISUAL, shape=shape)}
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(
