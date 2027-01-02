@@ -113,9 +113,10 @@ class DiffusionConfig(PreTrainedConfig):
         }
     )
 
-    # The original implementation doesn't sample frames for the last 7 steps,
-    # which avoids excessive padding and leads to improved training results.
-    drop_n_last_frames: int = 7  # horizon - n_action_steps - n_obs_steps + 1
+    # The original implementation doesn't sample the last `horizon - n_action_steps - n_obs_steps + 1`
+    # frames of each episode, which avoids excessive padding and leads to improved training results.
+    # Left as None, it is derived from the other fields in `__post_init__`.
+    drop_n_last_frames: int | None = None
 
     # Architecture / modeling.
     # Vision backbone.
@@ -167,6 +168,16 @@ class DiffusionConfig(PreTrainedConfig):
         super().__post_init__()
 
         """Input validation (not exhaustive)."""
+        max_action_steps = self.horizon - self.n_obs_steps + 1
+        if self.n_action_steps > max_action_steps:
+            raise ValueError(
+                "`n_action_steps` must be <= `horizon - n_obs_steps + 1`, the number of predicted actions "
+                f"from the current step onward. Got {self.n_action_steps=}, {self.horizon=} and "
+                f"{self.n_obs_steps=}."
+            )
+        if self.drop_n_last_frames is None:
+            self.drop_n_last_frames = max_action_steps - self.n_action_steps
+
         if not self.vision_backbone.startswith("resnet"):
             raise ValueError(
                 f"`vision_backbone` must be one of the ResNet variants. Got {self.vision_backbone}."
