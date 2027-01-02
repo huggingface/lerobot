@@ -62,6 +62,7 @@ from lerobot.datasets import DEFAULT_VIDEO_FILE_SIZE_IN_MB, VideoEncodingManager
 from lerobot.inference import InferenceEngine
 from lerobot.lerobot_types import RobotAction
 from lerobot.processor import robot_action_to_transition, transition_to_robot_action
+from lerobot.robots import episode_ended
 from lerobot.teleoperators import Teleoperator
 from lerobot.utils.action_interpolator import ActionInterpolator
 from lerobot.utils.constants import ACTION, OBS_STR
@@ -492,8 +493,14 @@ class DAggerStrategy(RolloutStrategy):
                     # Episode rotation derived from the video file-size target.
                     # Saving is deferred while a correction is ongoing so the
                     # episode boundary lands on a clean autonomous frame.
+                    # A sim robot's episode ending ends the recorded one too, mid-correction
+                    # included, so that no recorded episode spans a reset of the environment.
                     elapsed = time.perf_counter() - episode_start
-                    if elapsed >= episode_duration_s and phase != DAggerPhase.CORRECTING:
+                    sim_episode_ended = episode_ended(robot.inner)
+                    if (
+                        sim_episode_ended
+                        or (elapsed >= episode_duration_s and phase != DAggerPhase.CORRECTING)
+                    ) and dataset.has_pending_frames():
                         with (
                             self._pause_for_recording(ctx, resume_allowed=events.permits_autonomous_motion),
                             self._episode_lock,
@@ -518,6 +525,12 @@ class DAggerStrategy(RolloutStrategy):
                             episodes_since_push = 0
 
                         episode_start = time.perf_counter()
+                    if sim_episode_ended:
+                        logger.info("Sim episode ended, starting a new one")
+                        self._start_episode(robot, timer, resume_allowed=events.permits_autonomous_motion)
+                        episode_start = time.perf_counter()
+                        last_action = None
+                        correction_tick = 0
 
                     timer.wait()
 
@@ -696,6 +709,27 @@ class DAggerStrategy(RolloutStrategy):
                             last_action = ctx.processors.robot_action_processor((action_dict, obs))
 
                         engine.pump_query(obs_processed)
+
+                    # A correction never spans a reset of a sim robot's environment: one in
+                    # progress is saved when the episode ends, and the rest of it is the next one.
+                    if episode_ended(robot.inner):
+                        if phase == DAggerPhase.CORRECTING and dataset.has_pending_frames():
+                            with (
+                                self._pause_for_recording(
+                                    ctx, resume_allowed=events.permits_autonomous_motion
+                                ),
+                                self._episode_lock,
+                            ):
+                                dataset.save_episode()
+                            recorded += 1
+                            self._needs_push.set()
+                            logger.info("Correction %d/%d saved", recorded, num_episodes)
+                            log_say(f"Correction {recorded} saved", play_sounds)
+                            timer.log_episode_summary(f"correction {recorded}")
+                        logger.info("Sim episode ended, starting a new one")
+                        self._start_episode(robot, timer, resume_allowed=events.permits_autonomous_motion)
+                        last_action = None
+                        correction_tick = 0
 
                     timer.wait()
 

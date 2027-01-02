@@ -17,6 +17,7 @@
 Keys carry the protocol version, so a client and a server of different versions never connect.
 """
 
+import math
 from dataclasses import asdict, fields
 from typing import Any
 
@@ -59,14 +60,22 @@ def session_prefix(deployment: str, instance: str, session: str) -> str:
 
 
 def encode_descriptor(descriptor: EnvDescriptor) -> dict[str, Any]:
-    """Encode an env descriptor as a plain dict."""
-    return asdict(descriptor)
+    """Encode an env descriptor as a plain dict.
+
+    An env without an episode limit has `None`, since messages carry only finite numbers.
+    """
+    data = asdict(descriptor)
+    if data["max_episode_steps"] == math.inf:
+        data["max_episode_steps"] = None
+    return data
 
 
 def decode_descriptor(data: dict[str, Any]) -> EnvDescriptor:
     """Decode an env descriptor, ignoring fields added by newer servers."""
     known = {item.name for item in fields(EnvDescriptor)}
     values = {key: value for key, value in data.items() if key in known}
+    if values["max_episode_steps"] is None:
+        values["max_episode_steps"] = math.inf
     values["features"] = tuple(FeatureSpec(**feature) for feature in values["features"])
     values["action_feature"] = FeatureSpec(**values["action_feature"])
     return EnvDescriptor(**values)

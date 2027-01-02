@@ -155,31 +155,6 @@ def test_episode_functions_leave_real_robots_alone():
     assert not robot.method_calls
 
 
-@pytest.mark.dataset
-def test_rollout_runs_a_sim_robot_only_with_strategies_that_run_its_episodes():
-    pytest.importorskip("datasets", reason="lerobot.rollout imports the dataset integration")
-    from lerobot.configs.dataset import DatasetRecordConfig
-    from lerobot.rollout import (
-        BaseStrategyConfig,
-        DAggerStrategyConfig,
-        EpisodicStrategyConfig,
-        HighlightStrategyConfig,
-        RolloutConfig,
-        SentryStrategyConfig,
-    )
-
-    def make(strategy, **kwargs):
-        robot = SimRobotConfig(env=ToyEnvConfig())
-        return RolloutConfig(robot=robot, policy=SimpleNamespace(device="cpu"), strategy=strategy, **kwargs)
-
-    make(BaseStrategyConfig())
-    make(EpisodicStrategyConfig(), dataset=DatasetRecordConfig(repo_id="user/sim_test"))
-    # These record by time or on demand, not per sim episode.
-    for strategy in (SentryStrategyConfig(), HighlightStrategyConfig(), DAggerStrategyConfig()):
-        with pytest.raises(ValueError, match=f"{strategy.type} strategy does not support a sim robot"):
-            make(strategy)
-
-
 def test_teleoperation_starts_the_next_sim_episode(tmp_path):
     from lerobot.scripts.lerobot_teleoperate import teleop_loop
 

@@ -17,6 +17,7 @@
 import contextlib
 import importlib
 import logging
+import math
 import multiprocessing
 import traceback
 from collections.abc import Callable, Mapping
@@ -41,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 # Env attributes copied from a worker process after it builds the env and after each reset.
 _ENV_ATTRS = ("task_description", "task", "num_envs")
-# Episode limit for an env that declares none.
+# Episode limit for an env that declares none. An env whose episodes never end declares `math.inf`.
 _DEFAULT_MAX_EPISODE_STEPS = 500
 # Gymnasium 0.29, which some simulators pin (RoboMME's ManiSkill), has no AutoresetMode; there a vector env always
 # autoresets, so none from vector_env_fns is accepted.
@@ -66,14 +67,19 @@ class _LastStep:
         return self.terminated or self.truncated
 
 
-def _max_episode_steps(env: Any) -> int | None:
-    """Return the env's episode limit, looked up through Gymnasium wrappers, or None if it has none."""
+def _max_episode_steps(env: Any) -> float | None:
+    """Return the env's episode limit, looked up through Gymnasium wrappers, or None if it has none.
+
+    The limit is `math.inf` for an env whose episodes are never truncated.
+    """
     get_wrapper_attr = getattr(env, "get_wrapper_attr", None)
     try:
         limit = get_wrapper_attr("_max_episode_steps") if get_wrapper_attr else env._max_episode_steps
     except AttributeError:
         return None
-    return None if limit is None else int(limit)
+    if limit is None:
+        return None
+    return math.inf if limit == math.inf else int(limit)
 
 
 def _spaces(env: Any) -> tuple[spaces.Space, spaces.Space]:
@@ -229,7 +235,7 @@ def _describe(
     tasks: dict[str, list[int]],
     observations: Mapping[str, tuple[tuple[int, ...], str]],
     action_shape: tuple[int, ...],
-    max_episode_steps: int,
+    max_episode_steps: float,
 ) -> EnvDescriptor:
     """Describe observations given as `{name: (shape, dtype)}` and a 1-D action, with a suite's settings."""
     features = []
@@ -356,7 +362,7 @@ class LocalVectorEnv(gym.vector.VectorEnv):
         self._envs: list[Any] = []
         self._last: list[_LastStep] = []
         self._elapsed_steps: np.ndarray = np.zeros(num_envs, dtype=np.int64)
-        self._max_steps: list[int] = []
+        self._max_steps: list[float] = []
         self._latest: StepResult | None = None
         try:
             self.descriptor = self._first_descriptor(descriptor)
