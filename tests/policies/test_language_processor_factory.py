@@ -388,11 +388,12 @@ def test_pi0_fast_pins_model_and_processor_tokenizers(monkeypatch, tmp_path, rev
 
     action_loader = MagicMock()
     text_loader = MagicMock()
-    monkeypatch.setattr(modeling, "AutoProcessor", SimpleNamespace(from_pretrained=action_loader))
-    monkeypatch.setattr(modeling, "AutoTokenizer", SimpleNamespace(from_pretrained=text_loader))
-    monkeypatch.setattr(tokenizer_processor, "AutoProcessor", modeling.AutoProcessor)
-    monkeypatch.setattr(tokenizer_processor, "AutoTokenizer", modeling.AutoTokenizer)
-    monkeypatch.setattr(modeling, "PI0FastPytorch", MagicMock(side_effect=RuntimeError("stop before core")))
+    text_loader.return_value.bos_token_id = 17
+    text_loader.return_value.convert_tokens_to_ids.return_value = 31
+    monkeypatch.setattr(tokenizer_processor, "AutoProcessor", SimpleNamespace(from_pretrained=action_loader))
+    monkeypatch.setattr(tokenizer_processor, "AutoTokenizer", SimpleNamespace(from_pretrained=text_loader))
+    core = MagicMock(side_effect=RuntimeError("stop before core"))
+    monkeypatch.setattr(modeling, "PI0FastPytorch", core)
     config = factory.make_policy_config(
         "pi0_fast",
         device="cpu",
@@ -404,6 +405,8 @@ def test_pi0_fast_pins_model_and_processor_tokenizers(monkeypatch, tmp_path, rev
     config = type(config).from_pretrained(tmp_path, trust_remote_code=True)
     with pytest.raises(RuntimeError, match="stop before core"):
         modeling.PI0FastPolicy(config)
+    assert core.call_args.kwargs["bos_token_id"] == 17
+    assert core.call_args.kwargs["end_token_id"] == 31
     factory.make_pre_post_processors(config)
     assert action_loader.call_count == 2
     assert text_loader.call_count == 3
@@ -452,7 +455,10 @@ def test_explicit_policy_consent_overrides_supplied_config(
         pytest.importorskip("transformers")
         pytest.importorskip("scipy")
     model_cls = factory.get_policy_class(policy_type)
-    config = factory.make_policy_config(policy_type, device="cpu", trust_remote_code=config_consent)
+    # pretrained_path is set as in a loaded config: PI0FastPolicy fills it in otherwise.
+    config = factory.make_policy_config(
+        policy_type, device="cpu", trust_remote_code=config_consent, pretrained_path=tmp_path
+    )
 
     class ConstructionReachedError(Exception):
         pass
