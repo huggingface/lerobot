@@ -87,6 +87,13 @@ from .video_utils import (
 logger = logging.getLogger(__name__)
 
 
+def _preserve_tool_catalog(src_dataset: LeRobotDataset, dst_meta: LeRobotDatasetMetadata) -> None:
+    """Keep a declared tool catalog when an edit rewrites dataset metadata."""
+    if src_dataset.meta.info.tools:
+        dst_meta.info.tools = deepcopy(src_dataset.meta.info.tools)
+        write_info(dst_meta.info, dst_meta.root)
+
+
 def _load_episode_with_stats(src_dataset: LeRobotDataset, episode_idx: int) -> dict:
     """Load a single episode's metadata including stats from parquet file.
 
@@ -154,6 +161,7 @@ def delete_episodes(
         root=output_dir,
         use_videos=len(dataset.meta.video_keys) > 0,
     )
+    _preserve_tool_catalog(dataset, new_meta)
 
     episode_mapping = {old_idx: new_idx for new_idx, old_idx in enumerate(episodes_to_keep)}
 
@@ -259,6 +267,7 @@ def split_dataset(
             data_files_size_in_mb=dataset.meta.data_files_size_in_mb,
             video_files_size_in_mb=dataset.meta.video_files_size_in_mb,
         )
+        _preserve_tool_catalog(dataset, new_meta)
 
         video_metadata = None
         if dataset.meta.video_keys:
@@ -409,6 +418,7 @@ def modify_features(
         root=output_dir,
         use_videos=len(remaining_video_keys) > 0,
     )
+    _preserve_tool_catalog(dataset, new_meta)
 
     _copy_data_with_feature_changes(
         dataset=dataset,
@@ -1989,6 +1999,7 @@ def convert_image_to_video_dataset(
         data_files_size_in_mb=dataset.meta.data_files_size_in_mb,
         video_files_size_in_mb=dataset.meta.video_files_size_in_mb,
     )
+    _preserve_tool_catalog(dataset, new_meta)
     video_path_template = new_meta.video_path
     if video_path_template is None:
         raise ValueError("Destination metadata has no video_path defined")

@@ -1874,6 +1874,28 @@ def test_reencode_dataset_multi_key_multiprocessing(
         assert persisted_encoder == target_cfg
 
 
+def test_split_dataset_preserves_custom_tool_catalog(sample_dataset, tmp_path):
+    catalog = [
+        {
+            "type": "function",
+            "function": {
+                "name": "grasp",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"object": {"type": "string"}},
+                    "required": ["object"],
+                },
+            },
+        }
+    ]
+    sample_dataset.meta.tools = catalog
+
+    splits = split_dataset(sample_dataset, splits={"train": [0], "val": [1]}, output_dir=tmp_path / "splits")
+
+    assert splits["train"].meta.tools == catalog
+    assert splits["val"].meta.tools == catalog
+
+
 def test_remove_camera_then_split_dataset(sample_dataset, tmp_path):
     """A removed camera must not leave stats that break a later split."""
     camera = "observation.images.top"
