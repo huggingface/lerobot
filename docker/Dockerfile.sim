@@ -70,6 +70,30 @@ FROM libero_deps AS libero_native
 # RoboCerebra runs LIBERO's libero_10 suite with its own camera naming (see its config).
 FROM libero_deps AS robocerebra_native
 
+FROM base AS libero_pro_native
+# PRO exports the same Python namespace as LIBERO and LIBERO-plus. Keep the three engines isolated.
+RUN uv pip install --no-cache \
+    "robosuite==1.4.0" "bddl==1.0.1" "easydict==1.13" "mujoco==3.3.1" "gym==0.26.2" \
+    "hf-egl-probe==1.0.1" "matplotlib==3.10.8" "future==1.0.0" "numba==0.63.1" \
+    "cloudpickle==3.1.3" "imageio==2.39.0" "h5py==3.16.0" "scipy==1.16.3" "tqdm==4.70.2"
+ARG LIBERO_PRO_SHA=eafdb809426b13153aa1e4c42d6601844217dfec
+ARG LIBERO_PRO_DATA_SHA=bcaa82b85c591fc04151499ba61bfdba4bf55eb0
+ENV PYTHONPATH=/home/user_lerobot/libero-pro LIBERO_CONFIG_PATH=/home/user_lerobot/.libero \
+    LIBERO_PRO_DATA=/home/user_lerobot/libero-pro-data LEROBOT_SIM_REQUIRE_NUMPY=1 UV_NO_CACHE=1
+# Take the engine and meshes from the MIT repository. Use only the paired tasks and states below.
+RUN git init -q "$PYTHONPATH" && cd "$PYTHONPATH" \
+    && git sparse-checkout set libero/libero/assets libero/libero/benchmark libero/libero/envs libero/libero/utils \
+    && git fetch --depth 1 https://github.com/Zxy-MLlab/LIBERO-PRO.git "$LIBERO_PRO_SHA" \
+    && git checkout --detach FETCH_HEAD && rm -rf .git
+# LIBERO-PRO Research Team, CC BY 4.0. Retain the data card with the converted initial states.
+RUN python -c "from huggingface_hub import snapshot_download; \
+snapshot_download('zhouxueyang/LIBERO-Pro', repo_type='dataset', revision='$LIBERO_PRO_DATA_SHA', \
+                  allow_patterns=['README.md', 'bddl_files/*/*.bddl', 'init_files/*/*.pruned_init'], \
+                  local_dir='$LIBERO_PRO_DATA')" \
+    && mkdir -p "$LIBERO_CONFIG_PATH" \
+    && printf "benchmark_root: $PYTHONPATH/libero/libero\nassets: $PYTHONPATH/libero/libero/assets\nbddl_files: $LIBERO_PRO_DATA/bddl_files\ninit_states: $LIBERO_PRO_DATA/init_files\n" \
+       > "$LIBERO_CONFIG_PATH/config.yaml"
+
 FROM base AS libero_plus_native
 # unzip for the 6.4 GB assets.zip; Wand (ImageMagick) and fontconfig are LIBERO-plus build-time extras.
 USER root
@@ -413,7 +437,7 @@ COPY --chown=${SIM_USER} scripts/ci/convert_libero_init_states.py scripts/ci/pat
 COPY --chown=${SIM_USER} docker/sim /lerobot/docker/sim
 RUN uv pip install --no-cache --no-deps -e .
 # LIBERO family: convert trusted torch init states to NumPy with a temporary CPU torch.
-RUN case "${SIM}" in libero|robocerebra|libero_plus) \
+RUN case "${SIM}" in libero|robocerebra|libero_plus|libero_pro) \
         uv pip install "torch==2.14.1" --index-url https://download.pytorch.org/whl/cpu \
         && python scripts/ci/convert_libero_init_states.py /home/user_lerobot \
         && python scripts/ci/patch_libero_runtime.py /home/user_lerobot \

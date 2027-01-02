@@ -1,0 +1,94 @@
+# LIBERO-PRO
+
+[LIBERO-PRO](https://zxy-mllab.github.io/LIBERO-PRO-Webpage/) tests whether a policy can adapt when the objects, layout, wording or goal of a [LIBERO](./libero) task change. For example, the file for opening the middle drawer can now ask for the bottom drawer. The integration reads the instruction from the task definition (BDDL), just as the simulator does. It keeps the original task ID for comparisons.
+
+![LIBERO-PRO perturbations and example tasks](https://raw.githubusercontent.com/Zxy-MLlab/LIBERO-PRO/eafdb809426b13153aa1e4c42d6601844217dfec/images/overall.png)
+
+## Available tasks
+
+Append one suffix to a suite name. For example, `libero_goal_lan` evaluates reworded instructions and `libero_goal_task` evaluates changed goals. Each combination has 10 tasks with 50 pre-generated initial states per task.
+
+| Suite            | Tasks per variant | Step limit |
+| ---------------- | ----------------- | ---------- |
+| `libero_spatial` | 10                | 220        |
+| `libero_object`  | 10                | 280        |
+| `libero_goal`    | 10                | 300        |
+| `libero_10`      | 10                | 520        |
+
+| Suffix    | Change                    |
+| --------- | ------------------------- |
+| `_lan`    | Rephrase the instruction  |
+| `_object` | Change object properties  |
+| `_swap`   | Rearrange objects         |
+| `_task`   | Change the task objective |
+
+This integration covers the 160 paired tasks in the pinned LIBERO-PRO release. Generating new scenes, environment perturbations (`_env`), combinations (`_temp`) and LIBERO-PRO 2.0 are outside this release.
+
+## Run an evaluation
+
+LIBERO-PRO, LIBERO and LIBERO-plus all import as `libero`. Use the dedicated [simulator server](./simulation) to isolate the engine. From a LeRobot checkout on Linux with Docker Compose and NVIDIA GPU access, install the policy and client dependencies and start the simulator.
+
+```bash
+pip install -e ".[dataset,smolvla,remote]"
+lerobot-env-server --config_path=docker/sim/configs/libero_pro.yaml --docker=true \
+  --sim.task=libero_goal_lan,libero_goal_task
+```
+
+Pass the same suites to the client. This example runs one episode per task with the [SmolVLA LIBERO checkpoint](https://huggingface.co/lerobot/smolvla_libero/tree/a24f1f380461b665158d52acd140152c79e8b36d) (Apache-2.0).
+
+```bash
+lerobot-eval \
+  --policy.path=lerobot/smolvla_libero \
+  --policy.pretrained_revision=a24f1f380461b665158d52acd140152c79e8b36d \
+  --policy.device=cuda \
+  --env.type=libero_pro --env.task=libero_goal_lan,libero_goal_task \
+  --env.server.endpoint=tcp/127.0.0.1:7448 \
+  --rename_map='{"observation.images.image":"observation.images.camera1","observation.images.image2":"observation.images.camera2"}' \
+  --eval.n_episodes=1 --eval.batch_size=1 \
+  --output_dir=./outputs/eval/libero_pro
+```
+
+For a single task, add `--sim.kwargs='{gym_kwargs: {task_ids: [0]}}'` to the server command and `--env.task_ids='[0]'` to the client. Report results per suite and suffix. Keep hard resets and the default step limits for comparisons. Use `--eval.n_episodes=50` for all 50 initial states. The 30-step limit in CI checks that the pipeline runs and is too short for measuring task success.
+
+## Policy inputs and outputs
+
+At 20 Hz the policy receives the current instruction and the same inputs as LIBERO.
+
+| Key                         | Shape           | Meaning                                                              |
+| --------------------------- | --------------- | -------------------------------------------------------------------- |
+| `observation.images.image`  | `(3, 360, 360)` | Agent camera                                                         |
+| `observation.images.image2` | `(3, 360, 360)` | Wrist camera                                                         |
+| `observation.state`         | `(8,)`          | End-effector position, axis-angle rotation and two gripper positions |
+| `action`                    | `(7,)`          | Relative end-effector translation, rotation and a gripper command    |
+
+These are unbatched policy shapes before checkpoint preprocessing. The simulator sends HWC images. For checkpoints trained with absolute poses, set `control_mode` to `absolute` on both sides.
+
+## Reference results
+
+[Table 2 of the LIBERO-PRO paper](https://arxiv.org/html/2510.03827v1#S4) reports 93% success for π₀ on the semantic Goal variant and 0% on the changed-goal variant, using 50 episodes per task. The paper evaluates the original policy. To compare the [LeRobot π₀ checkpoint](https://huggingface.co/lerobot/pi0_libero_base/tree/98ac51b805725b9f6cc90ad0b92b8b8ecbefa9eb) (Gemma terms), install `pip install -e ".[pi]"` in the same client environment and make sure your account has access to the [PaliGemma tokenizer](https://huggingface.co/google/paligemma-3b-pt-224). With the server above running, use the following command.
+
+```bash
+lerobot-eval \
+  --policy.path=lerobot/pi0_libero_base \
+  --policy.pretrained_revision=98ac51b805725b9f6cc90ad0b92b8b8ecbefa9eb \
+  --policy.device=cuda --policy.n_action_steps=10 \
+  --env.type=libero_pro --env.task=libero_goal_lan,libero_goal_task \
+  --env.server.endpoint=tcp/127.0.0.1:7448 \
+  --eval.n_episodes=50 --eval.batch_size=1 \
+  --output_dir=./outputs/eval/libero_pro_pi0
+```
+
+## Training
+
+Keep the perturbations for evaluation. Train on the original [LIBERO demonstrations](https://huggingface.co/datasets/lerobot/libero) and pass a saved checkpoint to `lerobot-eval`.
+
+```bash
+lerobot-train --policy.type=smolvla --policy.load_vlm_weights=true \
+  --policy.push_to_hub=false --dataset.repo_id=lerobot/libero \
+  --output_dir=./outputs/libero_smolvla --steps=100000 --batch_size=64
+```
+
+## Sources and licenses
+
+- [LIBERO-PRO engine and meshes](https://github.com/Zxy-MLlab/LIBERO-PRO/tree/eafdb809426b13153aa1e4c42d6601844217dfec) at `eafdb80`, [MIT](https://github.com/Zxy-MLlab/LIBERO-PRO/blob/eafdb809426b13153aa1e4c42d6601844217dfec/LICENSE).
+- [Task definitions and initial states](https://huggingface.co/datasets/zhouxueyang/LIBERO-Pro/tree/bcaa82b85c591fc04151499ba61bfdba4bf55eb0) at `bcaa82b`, LIBERO-PRO Research Team, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The image converts the initial states to NumPy at build time and retains the dataset card.

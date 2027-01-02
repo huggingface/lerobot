@@ -43,6 +43,14 @@ benchmarks:
   rename_map:
     observation.images.image: observation.images.camera1
     observation.images.image2: observation.images.camera2
+- name: libero_pro
+  task: libero_spatial_task
+  parity: true
+  policy: lerobot/smolvla_libero
+  revision: a24f1f380461b665158d52acd140152c79e8b36d
+  rename_map:
+    observation.images.image: observation.images.camera1
+    observation.images.image2: observation.images.camera2
 - name: vlabench
   # Not insert_flower: its reset raises mjWARN_BADQACC (unstable physics), as on main.
   task: select_fruit,select_toy,select_book,select_painting,select_drink,select_ingredient,select_billiards,select_poker,add_condiment

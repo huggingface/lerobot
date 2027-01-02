@@ -648,6 +648,14 @@ class LiberoPlusEnvConfig(LiberoEnvConfig):
     is_libero_plus: bool = True
 
 
+@EnvConfig.register_subclass("libero_pro")
+@dataclass
+class LiberoProEnvConfig(LiberoEnvConfig):
+    """Evaluate the pre-generated LIBERO-PRO suites with the dedicated libero_pro simulator image."""
+
+    task: str = "libero_spatial_task"
+
+
 @EnvConfig.register_subclass("robocerebra")
 @dataclass
 class RoboCerebraEnvConfig(LiberoEnvConfig):

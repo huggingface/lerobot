@@ -145,6 +145,8 @@
     title: LIBERO
   - local: libero_plus
     title: LIBERO-plus
+  - local: libero_pro
+    title: LIBERO-PRO
   - local: metaworld
     title: Meta-World
   - local: robotwin
