@@ -290,7 +290,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
             )
         self.root = self.meta.root
         self.revision = self.meta.revision
-        self.meta.rescale_depth_stats(self._depth_output_unit)
 
         if episodes is not None and any(
             episode >= self.meta.total_episodes or episode < 0 for episode in episodes
@@ -308,6 +307,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
             logger.info(f"The episode filter matched {len(resolved)} episode(s).")
             episodes = resolved
         self.episodes = episodes
+        if self.episodes is not None:
+            self.meta.recompute_stats_for_episodes(self.episodes)
+        # Rescale after subset recomputation because per-episode parquet stats are stored in raw recorded units.
+        self.meta.rescale_depth_stats(self._depth_output_unit)
 
         if self._storage_root is not None and self.meta.storage_format == DEFAULT_STORAGE_FORMAT:
             raise ValueError(

@@ -404,7 +404,6 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         )
         self.root = self.meta.root
         self.revision = self.meta.revision
-        self.meta.rescale_depth_stats(self._depth_output_unit)
         # Check version
         check_version_compatibility(self.repo_id, self.meta._version, CODEBASE_VERSION)
         self.video_decoder_cache_size = (
@@ -424,6 +423,10 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
             if resolved_episodes is None
             else list(dict.fromkeys(resolved_episodes))
         )
+        if resolved_episodes is not None:
+            self.meta.recompute_stats_for_episodes(self._selected_episodes)
+        # Rescale after subset recomputation because per-episode parquet stats are stored in raw recorded units.
+        self.meta.rescale_depth_stats(self._depth_output_unit)
 
         self.delta_timestamps: dict[str, list[float]] | None = None
         self.delta_indices: dict[str, list[int]] | None = None
