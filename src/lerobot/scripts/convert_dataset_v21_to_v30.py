@@ -85,6 +85,8 @@ from lerobot.datasets import (
     get_parquet_num_frames,
     get_video_duration_in_s,
     load_info,
+    to_parquet_one_row_group_per_episode,
+    to_parquet_with_hf_images,
     update_chunk_file_indices,
     write_episodes,
     write_info,
@@ -198,16 +200,17 @@ def concat_data_files(paths_to_cat, new_root, chunk_idx, file_idx, image_keys):
     path = new_root / DEFAULT_DATA_PATH.format(chunk_index=chunk_idx, file_index=file_idx)
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    # Write one parquet row group per episode, matching the recording writer
+    # and `aggregate`, so readers can fetch an episode with a single
+    # byte-range read instead of decoding the whole shard (see #5891).
     if len(image_keys) > 0:
         schema = pa.Schema.from_pandas(concatenated_df)
         features = Features.from_arrow_schema(schema)
         for key in image_keys:
             features[key] = Image()
-        schema = features.arrow_schema
+        to_parquet_with_hf_images(concatenated_df, path, features=features)
     else:
-        schema = None
-
-    concatenated_df.to_parquet(path, index=False, schema=schema)
+        to_parquet_one_row_group_per_episode(concatenated_df, path)
 
 
 def convert_data(root: Path, new_root: Path, data_file_size_in_mb: int) -> list[dict[str, Any]]:
