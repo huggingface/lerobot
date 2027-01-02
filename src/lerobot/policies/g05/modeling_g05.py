@@ -763,7 +763,7 @@ class G05NativeBackend(nn.Module):
         """Split images into vision patches."""
         batch_frames, channels, height, width = images.shape
         grid_h, grid_w = height // patch_size, width // patch_size
-        temporal = images.unsqueeze(2).expand(-1, -1, temporal_patch_size, -1, -1)
+        temporal = images.unsqueeze(1).expand(-1, temporal_patch_size, -1, -1, -1)
         return (
             temporal.reshape(
                 batch_frames,
