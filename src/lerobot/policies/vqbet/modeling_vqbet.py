@@ -473,6 +473,8 @@ class VQBeTHead(nn.Module):
         )
         n_different_combinations = len(torch.unique(metric[2], dim=0))
         recon_l1_error = metric[0].detach().cpu().item()
+        if not self.training:
+            return loss, n_different_codes, n_different_combinations, recon_l1_error
         self.vqvae_model.optimized_steps += 1
         # if we updated RVQ more than `n_vqvae_training_steps` steps, we freeze the RVQ part.
         if self.vqvae_model.optimized_steps >= n_vqvae_training_steps:
@@ -782,7 +784,7 @@ class VqVae(nn.Module):
         self.config = config
         # 'discretized' indicates whether the Residual VQ part is trained or not. (After finishing the training, we set discretized=True)
         self.register_buffer("discretized", torch.tensor(False))
-        self.optimized_steps = 0
+        self.register_buffer("optimized_steps", torch.tensor(0))
         # we use the fixed number of layers for Residual VQ across all environments.
         self.vqvae_num_layers = 2
 
