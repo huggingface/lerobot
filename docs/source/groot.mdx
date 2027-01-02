@@ -221,6 +221,19 @@ uv run lerobot-rollout \
 > [!NOTE]
 > Value of `inference.queue_threshold` should not exceed 5 to ensure stable inference.
 
+> [!TIP]
+> A fine-tune of `nvidia/GR00T-N1.7-3B` needs only the `config.json` and `processor_config.json` of this base model, not its 6.9 GB of weights. With the name `nvidia/GR00T-N1.7-3B`, the whole base model is still downloaded. To keep the weights off the robot, download the two files into a folder, and pass `--policy.base_model_path=./groot_base` instead of the name:
+>
+> ```bash
+> # One file per command, or an older base model in the cache no longer loads without network.
+> hf download nvidia/GR00T-N1.7-3B config.json --local-dir groot_base
+> hf download nvidia/GR00T-N1.7-3B processor_config.json --local-dir groot_base
+> ```
+>
+> The policy also reads the JSON files of the gated `nvidia/Cosmos-Reason2-2B`, so accept its license on the Hub and log in with `hf auth login`. For a robot without network, first download the fine-tune and these files into its cache, with `hf download $MODEL_ID` and `hf download nvidia/Cosmos-Reason2-2B --include "*.json"`, then start it with `HF_HUB_OFFLINE=1`.
+>
+> A PEFT adapter of the base model still needs the weights, and so does a training that resumes from a sharded checkpoint.
+
 ## License
 
 GR00T N1.7 is released under the [NVIDIA Open Model License Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/).
