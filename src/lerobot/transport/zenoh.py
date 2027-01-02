@@ -122,16 +122,18 @@ class BoundedSubscriber(Generic[T]):  # noqa: UP046
         self.oversized = 0
         self._closed = False
         self._on_close: Callable[[], None] | None = None
+        self._lock = threading.RLock()
 
     def _offer(self, value: T) -> bool:
-        if self._closed:
-            return False
-        try:
-            self._queue.put_nowait(value)
-            return True
-        except Full:
-            self.dropped += 1
-            return False
+        with self._lock:
+            if self._closed:
+                return False
+            try:
+                self._queue.put_nowait(value)
+                return True
+            except Full:
+                self.dropped += 1
+                return False
 
     def get(self, timeout: float | None = 0) -> T:
         """Return the oldest item or raise ``queue.Empty`` after ``timeout`` seconds.
@@ -145,18 +147,19 @@ class BoundedSubscriber(Generic[T]):  # noqa: UP046
         Repeated calls are harmless. Closing does not wake a consumer already
         blocked in ``get(None)``; applications should use bounded waits.
         """
-        self._closed = True
-        if self._handle is not None:
-            self._handle.undeclare()
-            self._handle = None
-        while True:
-            try:
-                self._queue.get_nowait()
-            except Empty:
-                break
-        if self._on_close is not None:
-            self._on_close()
-            self._on_close = None
+        with self._lock:
+            self._closed = True
+            handle, self._handle = self._handle, None
+            on_close, self._on_close = self._on_close, None
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except Empty:
+                    break
+        if handle is not None:
+            handle.undeclare()
+        if on_close is not None:
+            on_close()
 
 
 @dataclass(frozen=True)
@@ -176,12 +179,14 @@ class PresenceToken:
     def __init__(self, handle: Any, on_close: Callable[["PresenceToken"], None]):
         self._handle = handle
         self._on_close = on_close
+        self._lock = threading.Lock()
 
     def undeclare(self) -> None:
         """Remove the token once and release it from its owning transport."""
-        if self._handle is not None:
-            self._handle.undeclare()
-            self._handle = None
+        with self._lock:
+            handle, self._handle = self._handle, None
+        if handle is not None:
+            handle.undeclare()
             self._on_close(self)
 
 
@@ -255,19 +260,34 @@ class BoundedQueryable(BoundedSubscriber[PendingQuery]):
         # Direct callbacks make no network calls and never wait for capacity or model work.
         value = query.payload
         if value is not None and len(value) > self.max_payload_bytes:
-            self.oversized += 1
+            with self._lock:
+                self.oversized += 1
+            query.drop()
             return
-        if self._closed or not self._slots.acquire(blocking=False):
-            self.dropped += 1
-            return
-        pending = PendingQuery(query, b"" if value is None else value.to_bytes(), self)
-        self._pending.add(pending)
-        if not self._offer(pending):
-            # Dropping the last Python reference releases the query without a blocking reply.
-            self._release(pending)
+        with self._lock:
+            if self._closed or not self._slots.acquire(blocking=False):
+                self.dropped += 1
+                return
+        try:
+            payload = b"" if value is None else value.to_bytes()
+            pending = PendingQuery(query, payload, self)
+        except BaseException:
+            self._slots.release()
+            query.drop()
+            raise
+        with self._lock:
+            if self._closed:
+                self._release(pending)
+                return
+            self._pending.add(pending)
+            if not self._offer(pending):
+                # Dropping the last Python reference releases the query without a blocking reply.
+                self._release(pending)
 
     def _release(self, pending: PendingQuery) -> None:
-        if pending in self._pending:
+        with self._lock:
+            if pending not in self._pending:
+                return
             self._pending.remove(pending)
             self._slots.release()
 
@@ -277,7 +297,9 @@ class BoundedQueryable(BoundedSubscriber[PendingQuery]):
         Uses the same timeout semantics as ``BoundedSubscriber.get`` and raises
         ``queue.Empty`` if no live query arrives within that wait."""
         # The server worker polls even while idle, reclaiming expired reply handles.
-        for pending in tuple(self._pending):
+        with self._lock:
+            snapshot = tuple(self._pending)
+        for pending in snapshot:
             if pending.expired:
                 pending.drop()
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -290,9 +312,21 @@ class BoundedQueryable(BoundedSubscriber[PendingQuery]):
 
     def close(self) -> None:
         """Undeclare the queryable and release queued and in-flight query handles."""
-        super().close()
-        for pending in tuple(self._pending):
-            pending.drop()
+        first_error: Exception | None = None
+        try:
+            super().close()
+        except Exception as exc:
+            first_error = exc
+        with self._lock:
+            remaining = tuple(self._pending)
+        for pending in remaining:
+            try:
+                pending.drop()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
 
 class ZenohTransport:
