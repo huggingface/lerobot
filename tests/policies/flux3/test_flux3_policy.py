@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 import torch
+import torch._dynamo.testing
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from torch import nn
@@ -430,20 +431,24 @@ def test_timestep_sampler_and_augmentation():
 
 def test_cosmos_unipc_schedule_and_solver():
     sigmas, ticks = sampling.cosmos_unipc_schedule(4, 5.0)
-    assert ticks.tolist() == [999, 937, 833, 624]
+    assert ticks == [999, 937, 833, 624]
     assert sigmas.shape == (5,) and sigmas[-1] == 0 and sigmas[0] > 0.999
     x0 = {"x_video": torch.randn(1, 6, 2), "x_a": torch.randn(1, 3, 2)}
     torch.manual_seed(0)
     samples = {k: torch.randn_like(v) for k, v in x0.items()}
-    tick_list = ticks.tolist()
+    times = [tick / 1000 for tick in ticks]
 
-    def predict(s, tick):  # a perfect velocity model of one sample
-        sigma = sigmas[tick_list.index(int(tick))]
+    def predict(s, t):  # a perfect velocity model of one sample
+        sigma = sigmas[times.index(t)]
         return {k: (s[k] - x0[k]) / sigma for k in s}
 
     out = sampling.cosmos_unipc_order2(samples, predict, n_steps=4, shift=5.0)
     for k in x0:
         assert torch.allclose(out[k], x0[k], atol=1e-3), k
+    counter = torch._dynamo.testing.CompileCounter()
+    with torch.inference_mode():  # as in lerobot-rollout
+        torch.compile(sampling.cosmos_unipc_order2, backend=counter)(samples, predict, n_steps=4, shift=5.0)
+    assert counter.frame_count == 1  # all steps in one graph
 
 
 def test_remap_shared_action_keys_and_fresh_heads():
@@ -682,6 +687,75 @@ def test_policy_single_layout_relative_actions_and_cfg_one(fake_vae):
     assert torch.isfinite(loss) and info["n_valid_windows"] == 2
 
 
+def test_euler_takes_the_shifted_times_in_float32():
+    times = []
+
+    def velocity(samples, t):  # a stand-in for the DiT
+        times.append(t)
+        return {"x": torch.ones(1)}
+
+    out = sampling.euler({"x": torch.zeros(1)}, velocity, n_steps=4, alpha=5.0)["x"]
+    # 1, 3/4, 1/2 and 1/4, shifted by 5. The network gets exactly these float32 values.
+    assert times == [1.0, 15 / 16, torch.tensor(5 / 6).item(), 5 / 8]
+    torch.testing.assert_close(out, torch.tensor([-1.0]))
+
+
+@pytest.mark.parametrize(
+    "make_config,overrides",
+    # UniPC solves a linear system from its third step on.
+    [
+        (single_config, {"num_inference_steps": 3}),
+        (task_config, {"num_inference_steps": 1, "sampler": "euler"}),
+    ],
+    ids=["frame-unipc", "history-euler"],
+)
+def test_exported_policy_takes_its_noise_as_inputs(fake_vae, monkeypatch, make_config, overrides):
+    # The history is encoded one frame at a time.
+    monkeypatch.setattr(FakeVideoVAE, "encode_task", FakeVideoVAE.encode, raising=False)
+    policy = Flux3Policy(make_config(**overrides)).eval()
+    cfg, gen = policy.config, torch.Generator().manual_seed(policy.config.inference_seed)
+    steps = (cfg.n_obs_steps,) if cfg.conditioning == "history" else ()
+    images, state = torch.full((1, *steps, 3, 64, 96), 0.5), torch.full((1, *steps, 6), 0.5)
+    n_pred = policy.packer.predicted_latent_frames(cfg)
+
+    def draw_noise():  # its first pair is what the policy draws
+        return {
+            "video_noise": torch.randn(1, packing.LATENT_CHANNELS, n_pred, *cfg.latent_hw, generator=gen),
+            "noise": torch.randn(1, cfg.action_dim, cfg.chunk_size, generator=gen),
+        }
+
+    class Predict(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.policy = policy
+
+        def forward(self, images, state, noise, video_noise):
+            batch = {"observation.images.top": images, OBS_STATE: state, "task": ["stack the cubes"]}
+            return self.policy.predict_action_chunk(batch, noise=noise, video_noise=video_noise)
+
+    model, noise = Predict(), draw_noise()
+    with torch.inference_mode():  # as in lerobot-eval, which fills the text cache
+        expected = model(images, state, **noise)
+    for key in noise:  # the policy draws the one that is missing
+        assert torch.equal(model(images, state, **{**noise, key: None}), expected)
+    monkeypatch.setattr(torch, "Generator", None)  # with both noises given, the policy draws none
+    program = torch.export.export(model, (images, state), kwargs=noise, strict=False).run_decompositions({})
+    assert not program.range_constraints  # the timesteps are constants
+    assert torch.equal(program.module()(images, state, **noise), expected)
+    for key, other in draw_noise().items():
+        changed = {**noise, key: other}
+        eager = model(images, state, **changed)
+        assert not torch.equal(eager, expected)
+        assert torch.equal(program.module()(images, state, **changed), eager)
+
+
+def test_export_leaves_the_text_cache_alone(fake_vae, monkeypatch):
+    policy = Flux3Policy(droid_config())
+    monkeypatch.setattr(torch.compiler, "is_exporting", lambda: True)
+    policy._context("open the drawer", torch.device("cpu"))
+    assert not policy._ctx_cache
+
+
 def test_gripper_flip_is_applied_symmetrically(fake_vae):
     cfg = droid_config()
     policy = Flux3Policy(cfg)
@@ -769,6 +843,13 @@ def test_compile_model_wraps_the_inference_dit_forward_only(fake_vae, monkeypatc
     eager = Flux3Policy(droid_config(n_action_steps=4)).eval()
     eager.predict_action_chunk(obs)
     assert eager._compiled_dit is None and len(compiled_fns) == 1  # flag off: torch.compile never called
+
+
+def test_compiled_policy_does_not_compile_its_dit(fake_vae):
+    policy = Flux3Policy(droid_config(compile_model=True))
+    # As `lerobot-rollout --use_torch_compile=true`: with `_compiled_dit` set, the next call would compile again.
+    assert torch.compile(lambda: policy._inference_dit() is policy.dit, backend="eager")()
+    assert policy._compiled_dit is None
 
 
 @pytest.mark.parametrize("sharded", [False, True])

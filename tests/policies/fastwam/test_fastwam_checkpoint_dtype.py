@@ -119,6 +119,87 @@ def training_batch():
 
 
 @pytest.mark.parametrize("flags", [{}, DOT_FLAGS], ids=["default", "fasterwam"])
+def test_compiled_action_inference_matches_eager(offline_components, monkeypatch, flags):
+    compile_fn, full_graph = torch.compile, {}
+
+    def run_eagerly(module, example_inputs):
+        # compile_action_infer uses fullgraph=True, which PyTorch 2.11 refuses when a size comes from a tensor.
+        assert not module.graph.find_nodes(op="call_method", target="item")
+        return module.forward
+
+    def compile_eagerly(fn, *, fullgraph, **kwargs):
+        full_graph[fn.__name__] = fullgraph
+        return compile_fn(fn, backend=run_eagerly, fullgraph=fullgraph)
+
+    monkeypatch.setattr(torch, "compile", compile_eagerly)
+    torch.manual_seed(1234)
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32, compile_action_infer=True, **flags)).eval()
+    batch, noise = training_batch(), torch.randn(1, 8, 3)
+    with torch.no_grad():
+        compiled = policy.predict_action_chunk(batch, noise=noise)
+        policy.config.compile_action_infer = False
+        eager = policy.predict_action_chunk(batch, noise=noise)
+    assert full_graph == {"prefill_video_cache": True, "_predict_action_noise_with_cache": True}
+    torch.testing.assert_close(compiled, eager)
+
+
+def test_compiled_policy_does_not_compile_its_action_inference(offline_components):
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32, compile_action_infer=True)).eval()
+    # As `lerobot-rollout --use_torch_compile=true`: with compiled functions set, the next call would compile again.
+    torch.compile(policy.predict_action_chunk, backend="eager")(training_batch(), noise=torch.randn(1, 8, 3))
+    assert not hasattr(policy.model, "_compiled_action_denoiser")
+
+
+@pytest.mark.filterwarnings("error:.*assigned during export")  # an export leaves the text cache alone
+@pytest.mark.parametrize(
+    "flags,text", [({}, "task"), (DOT_FLAGS, "context")], ids=["default-task", "fasterwam-context"]
+)
+def test_exported_policy_takes_noise_as_an_input_and_matches_eager(offline_components, flags, text):
+    torch.manual_seed(1234)
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32, **flags)).eval()
+    batch = training_batch()
+    del batch["action"]
+    # The task has one token. The encoder also returns values for the padding, which the context has as zeros.
+    encoded, mask = batch["context"].clone(), torch.tensor([[1, 0, 0, 0]])
+    batch["context"][:, 1:] = 0
+    policy.model.tokenizer = lambda prompt, **kwargs: (mask, mask)
+    policy.model.text_encoder = lambda ids, mask: encoded
+
+    class Predict(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.policy = policy
+
+        def forward(self, batch, noise):
+            return self.policy.predict_action_chunk(batch, noise=noise)
+
+    noise = torch.randn(1, 8, 3)
+    expected = policy.predict_action_chunk(batch, noise=noise)
+    if text == "task":
+        del batch["context"], batch["context_mask"]
+        batch["task"] = "pick up the cube"
+    model = Predict()
+    program = torch.export.export(model, (batch, noise), strict=False)
+    assert not program.range_constraints  # no size depends on a tensor
+    torch.testing.assert_close(program.module()(batch, noise), expected)
+    other = torch.randn(1, 8, 3)
+    eager_other = model(batch, other)
+    assert not torch.equal(eager_other, expected)
+    torch.testing.assert_close(program.module()(batch, other), eager_other)
+
+
+def test_an_export_gets_no_inference_tensor_from_the_text_cache(offline_components, monkeypatch):
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32))
+    policy.model.tokenizer = lambda prompt, **kwargs: (torch.ones(1, 4, dtype=torch.long),) * 2
+    policy.model.text_encoder = lambda ids, mask: torch.randn(1, 4, 8)
+    with torch.inference_mode():  # as in lerobot-eval, which fills the text cache
+        policy._encode_prompt_cached("pick up the cube")
+    monkeypatch.setattr(torch.compiler, "is_exporting", lambda: True)
+    context, _ = policy._encode_prompt_cached("pick up the cube")
+    assert not context.is_inference()
+
+
+@pytest.mark.parametrize("flags", [{}, DOT_FLAGS], ids=["default", "fasterwam"])
 @pytest.mark.parametrize(
     "device,dtype",
     [
@@ -138,7 +219,8 @@ def test_public_dtype_train_infer_and_checkpoint(offline_components, tmp_path, f
     policy = FastWAMPolicy(tiny_config(dtype=dtype, device=device, **flags))
     batch = training_batch()
     with torch.autocast(device, dtype=torch.bfloat16, enabled=dtype == torch.bfloat16):
-        loss, _ = policy(batch)
+        # Two samples, because the grid sizes need one entry per sample.
+        loss, _ = policy({key: torch.cat([value, value]) for key, value in batch.items()})
     loss.backward()
     assert torch.isfinite(loss)
     grads = [p.grad for p in policy.parameters() if p.grad is not None]

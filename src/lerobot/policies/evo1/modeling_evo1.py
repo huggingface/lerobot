@@ -490,6 +490,10 @@ class Evo1Policy(PreTrainedPolicy):
 
         `noise` is the optional starting sample of the flow, shape
         `(batch_size, chunk_size, max_action_dim)`. When it is None, it is drawn uniformly from [-1, 1).
+
+        An exported program serves the task it was exported with and does not check the embodiment ids. The export
+        needs `use_flash_attn=False` if flash-attn is installed, and `TRANSFORMERS_DISABLE_TORCH_CHECK=1` before
+        PyTorch 2.12 or if the program is lowered twice.
         """
         inference_delay = kwargs.get("inference_delay")
         prev_chunk_left_over = kwargs.get("prev_chunk_left_over")

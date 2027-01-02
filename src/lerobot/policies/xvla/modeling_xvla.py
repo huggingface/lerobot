@@ -161,25 +161,20 @@ class XVLAModel(nn.Module):
         self,
         input_ids: torch.LongTensor,
         pixel_values: torch.FloatTensor,
-        image_mask: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
         """
         Encode text and multi-view images via Florence2 encoder.
+
+        ``pixel_values`` holds only the views that are present. Zero features follow for the views missing up
+        to ``config.num_image_views``.
         """
         batch_size, num_views = pixel_values.shape[:2]
-        flat_mask = image_mask.view(-1).to(dtype=torch.bool)
-        flat_images = pixel_values.flatten(0, 1)
-        num_valid = int(flat_mask.sum().item())
-        if num_valid == 0:
-            raise ValueError("At least one image view must be valid per batch.")
+        image_features = self.vlm.get_image_features(pixel_values.flatten(0, 1)).pooler_output
+        tokens_per_view, hidden_dim = image_features.shape[1:]
 
-        valid_images = flat_images[flat_mask]
-        valid_feats = self.vlm.get_image_features(valid_images).pooler_output
-        tokens_per_view, hidden_dim = valid_feats.shape[1:]
-
-        image_features = valid_feats.new_zeros((batch_size * num_views, tokens_per_view, hidden_dim))
-        image_features[flat_mask] = valid_feats
         image_features = image_features.view(batch_size, num_views, tokens_per_view, hidden_dim)
+        total_views = max(num_views, self.config.num_image_views or 0)
+        image_features = pad_tensor_along_dim(image_features, total_views, dim=1)
         inputs_embeds = self.vlm.get_input_embeddings()(input_ids)
 
         # XVLA prepends the primary view's image tokens to the text embeddings and attends to everything.
@@ -198,7 +193,6 @@ class XVLAModel(nn.Module):
         self,
         input_ids: torch.LongTensor,
         image_input: torch.FloatTensor,
-        image_mask: torch.Tensor,
         domain_id: torch.LongTensor,
         proprio: torch.Tensor,
         action: torch.Tensor,
@@ -211,7 +205,7 @@ class XVLAModel(nn.Module):
         proprio = proprio.to(dtype=target_dtype)
         action = action.to(dtype=target_dtype)
 
-        enc = self.forward_vlm(input_ids, image_input, image_mask)
+        enc = self.forward_vlm(input_ids, image_input)
 
         batch_size = input_ids.shape[0]
         t = (
@@ -236,7 +230,6 @@ class XVLAModel(nn.Module):
         self,
         input_ids: torch.LongTensor,
         image_input: torch.FloatTensor,
-        image_mask: torch.Tensor,
         domain_id: torch.LongTensor,
         proprio: torch.Tensor,
         steps: int,
@@ -249,7 +242,7 @@ class XVLAModel(nn.Module):
         image_input = image_input.to(dtype=target_dtype)
         proprio = proprio.to(dtype=target_dtype)
 
-        enc = self.forward_vlm(input_ids, image_input, image_mask)
+        enc = self.forward_vlm(input_ids, image_input)
 
         batch_size = input_ids.shape[0]
         action_dim = self.dim_action
@@ -297,7 +290,7 @@ class XVLAPolicy(PreTrainedPolicy):
         }
 
     def validate_chunk_input_features(self, features: tuple[FeatureSpec, ...]) -> None:
-        """Declare XVLA's existing image masks/resizing and state zero-padding.
+        """Declare XVLA's zero features for missing cameras, image resizing and state zero-padding.
 
         Deployments name the physical cameras and state coordinates explicitly.
         A different state width is accepted only with identity normalization; truncating
@@ -352,7 +345,7 @@ class XVLAPolicy(PreTrainedPolicy):
             state = state[:, -1, :]
         return pad_vector(state, self.model.dim_proprio, truncate=True)
 
-    def _prepare_images(self, batch: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
+    def _prepare_images(self, batch: dict[str, Tensor]) -> Tensor:
         present_img_keys = [key for key in self.config.image_features if key in batch]
         if len(present_img_keys) == 0:
             raise ValueError(
@@ -361,28 +354,13 @@ class XVLAPolicy(PreTrainedPolicy):
             )
 
         images = []
-        masks = []
         for key in present_img_keys:
             img = batch[key][:, -1] if batch[key].ndim == 5 else batch[key]
             if self.config.resize_imgs_with_padding is not None:
                 img = resize_with_pad(img, *self.config.resize_imgs_with_padding, pad_value=0.0)
             images.append(img)
-            masks.append(torch.ones(img.size(0), dtype=torch.bool, device=img.device))
 
-        stacked_imgs = torch.stack(images, dim=1)
-        stacked_masks = torch.stack(masks, dim=1)
-
-        total_views = self.config.num_image_views or stacked_imgs.size(1)
-        total_views = max(total_views, stacked_imgs.size(1))
-        num_pad = total_views - stacked_imgs.size(1)
-        if num_pad > 0:
-            pad_shape = (stacked_imgs.size(0), num_pad, *stacked_imgs.shape[2:])
-            pad_imgs = stacked_imgs.new_zeros(pad_shape)
-            pad_masks = stacked_masks.new_zeros((stacked_masks.size(0), num_pad))
-            stacked_imgs = torch.cat([stacked_imgs, pad_imgs], dim=1)
-            stacked_masks = torch.cat([stacked_masks, pad_masks], dim=1)
-
-        return stacked_imgs, stacked_masks
+        return torch.stack(images, dim=1)
 
     def _get_domain_id(self, batch: dict[str, Tensor], batch_size: int, device: torch.device) -> Tensor:
         candidate = None
@@ -421,13 +399,12 @@ class XVLAPolicy(PreTrainedPolicy):
     def _build_model_inputs(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
         input_ids = batch[OBS_LANGUAGE_TOKENS]
         batch_size = input_ids.shape[0]
-        images, image_mask = self._prepare_images(batch)
+        images = self._prepare_images(batch)
         domain_id = self._get_domain_id(batch, batch_size, images.device)
         proprio = self._prepare_state(batch, batch_size, images.device)
         return {
             "input_ids": input_ids,
             "image_input": images,
-            "image_mask": image_mask,
             "domain_id": domain_id,
             "proprio": proprio,
         }

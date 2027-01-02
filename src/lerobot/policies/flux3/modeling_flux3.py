@@ -43,6 +43,7 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 
 from ..checkpoint import SafetensorsCheckpoint
 from ..pretrained import PreTrainedPolicy
+from ..utils import is_exporting
 from .configuration_flux3 import Flux3Config
 from .f3 import (
     REQUIRED_CONTENT_STREAMS,
@@ -214,7 +215,8 @@ class Flux3Policy(PreTrainedPolicy):
         Only inference uses it. Training keeps the eager forward until compilation under caption-length
         batching and gradient checkpointing has been measured.
         """
-        if not self.config.compile_model:
+        # An outer torch.compile covers it. Setting `_compiled_dit` inside that would recompile the next call.
+        if not self.config.compile_model or torch.compiler.is_compiling():
             return self.dit
         if self._compiled_dit is None:
             self._compiled_dit = torch.compile(self.dit.forward)
@@ -403,8 +405,12 @@ class Flux3Policy(PreTrainedPolicy):
             ctx = text_context(
                 self.frozen.text_encoder, caption, device, fixed_length=self.config.text_fixed_length
             )
-            self._ctx_cache[caption] = (ctx.to(self.dtype_), packing.pack_text(ctx, VEC_DIM)["ctx_ids"])
-        return self._ctx_cache[caption]
+            hit = (ctx.to(self.dtype_), packing.pack_text(ctx, VEC_DIM)["ctx_ids"])
+            # Before PyTorch 2.10 the fake tensors of an export would stay in the cache.
+            if not is_exporting():
+                self._ctx_cache[caption] = hit
+        # An exported program can fail on an inference tensor where gradients are on, so an export gets a copy.
+        return hit[0].clone() if is_exporting() else hit[0], hit[1]
 
     def _cast_inputs(self, kwargs: dict[str, Tensor]) -> dict[str, Tensor]:
         """Streams, context and vector in the DiT dtype; timesteps stay fp32 (bf16 collapses t near 1); ids stay int."""
@@ -522,10 +528,11 @@ class Flux3Policy(PreTrainedPolicy):
         ak, ck = f"x_{m}", f"x_{m}_cond"
         device = cond["x_video_cond"].device
         n_pred = self.packer.predicted_latent_frames(cfg)
-        rng = torch.Generator().manual_seed(seed)
-        # Draw both samples in their usual order, so passing one of them leaves the other unchanged.
-        drawn_video = torch.randn(1, packing.LATENT_CHANNELS, n_pred, *cfg.latent_hw, generator=rng)
-        drawn_action = torch.randn(1, cfg.action_dim, cfg.chunk_size, generator=rng)
+        if video_noise is None or action_noise is None:
+            rng = torch.Generator().manual_seed(seed)
+            # Draw both samples in their usual order, so passing one of them leaves the other unchanged.
+            drawn_video = torch.randn(1, packing.LATENT_CHANNELS, n_pred, *cfg.latent_hw, generator=rng)
+            drawn_action = torch.randn(1, cfg.action_dim, cfg.chunk_size, generator=rng)
         if video_noise is None:
             video_noise = drawn_video
         else:
@@ -562,8 +569,7 @@ class Flux3Policy(PreTrainedPolicy):
         ctx_uc = self._context("", device) if any(g != 1.0 for g in guidance.values()) else None
         dit = self._inference_dit()
 
-        def predict(samples: dict[str, Tensor], t) -> dict[str, Tensor]:
-            t = float(t) / 1000.0 if isinstance(t, Tensor) and not t.is_floating_point() else float(t)
+        def predict(samples: dict[str, Tensor], t: float) -> dict[str, Tensor]:
             timesteps = {
                 "x_video_timesteps": torch.full((1, samples["x_video"].shape[1]), t, device=device),
                 f"{ak}_timesteps": torch.full((1, cfg.chunk_size), t, device=device),
@@ -606,6 +612,9 @@ class Flux3Policy(PreTrainedPolicy):
         ``noise`` is the starting action sample ``(B, action_dim, chunk_size)`` and ``video_noise`` the
         starting video latent ``(B, 96, n_pred, *latent_hw)``, where ``n_pred`` is the number of predicted
         latent frames. When None, each is drawn from a CPU generator seeded with ``inference_seed``.
+        An exported program does not set the seed, so it needs both as inputs. Directly before the export,
+        call this once with the same task, or the program also holds the text encoder. Before PyTorch 2.11,
+        the export needs ``compile_model=False``.
         """
         if kwargs:
             raise NotImplementedError("flux3 does not implement RTC inference arguments yet")

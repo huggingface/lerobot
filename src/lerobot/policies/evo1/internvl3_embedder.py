@@ -18,6 +18,7 @@ import logging
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torchvision.transforms.functional as tvf
@@ -156,6 +157,10 @@ class InternVL3Embedder(nn.Module):
             code_revision=revision or code_revision,
             **loading_kwargs,
         ).to(self._requested_device)
+        # Up to max_position_embeddings dynamic RoPE equals default RoPE, which torch.export can trace.
+        rotary_emb = self.model.language_model.rotary_emb
+        if rotary_emb.rope_type == "dynamic" and max_text_length <= rotary_emb.original_max_seq_len:
+            rotary_emb.rope_type = "default"
 
         checkpoint_image_size = getattr(self.model.config.vision_config, "image_size", None)
         if isinstance(checkpoint_image_size, (list, tuple)):
@@ -326,24 +331,26 @@ class InternVL3Embedder(nn.Module):
 
         model_inputs = self.tokenizer(
             list(prompts),
-            return_tensors="pt",
             padding=True,
             truncation=True,
             max_length=self.max_text_length,
-        ).to(self.device)
-        input_ids = model_inputs["input_ids"]
-        if input_ids.shape[1] >= self.max_text_length:
+        )
+        token_lists = model_inputs["input_ids"]
+        if len(token_lists[0]) >= self.max_text_length:
             # Truncation cuts from the right, so text is dropped before image placeholders — but a
             # large max_views * image_seq_length budget can still eat into them. Fail loudly instead
             # of letting the VLM crash on a placeholder/vision-feature count mismatch.
             expected_image_tokens = self.num_image_token * sum(batch_num_tiles_list[0])
-            image_token_counts = (input_ids == self.img_context_token_id).sum(dim=1)
-            if not bool((image_token_counts == expected_image_tokens).all()):
+            # Not with `list.count`: before PyTorch 2.13, a compiled policy can then fail on its second task.
+            image_token_counts = (np.asarray(token_lists) == self.img_context_token_id).sum(axis=1)
+            if (image_token_counts != expected_image_tokens).any():
                 raise ValueError(
                     f"Prompt truncation at max_text_length={self.max_text_length} cut into the "
                     f"image placeholder tokens ({expected_image_tokens} expected per sample). "
                     "Increase max_text_length or reduce max_views."
                 )
+        model_inputs = model_inputs.convert_to_tensors("pt").to(self.device)
+        input_ids = model_inputs["input_ids"]
         attention_mask = self._mask_absent_image_tokens(
             input_ids, model_inputs["attention_mask"], image_masks, batch_num_tiles_list
         )
