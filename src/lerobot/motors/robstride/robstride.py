@@ -18,7 +18,6 @@ import logging
 import time
 from contextlib import contextmanager
 from copy import deepcopy
-from functools import cached_property
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -135,9 +134,9 @@ class RobstrideMotorsBus(MotorsBusBase):
             # Damiao-style defaults: fixed gains at startup for every motor.
             self._gains[name] = {"kp": 10.0, "kd": 0.5}
 
-            # Map recv_id to motor name for filtering responses
-            if motor.recv_id is not None:
-                self._recv_id_to_motor[motor.recv_id] = name
+            # Map recv_id to motor name for filtering responses (fallback to motor.id when omitted)
+            recv_id = motor.recv_id if motor.recv_id is not None else motor.id
+            self._recv_id_to_motor[recv_id] = name
         # Motor Mode
         self.enabled: dict[str, bool] = {}
         self.operation_mode: dict[str, ControlMode] = {}
@@ -1080,7 +1079,7 @@ class RobstrideMotorsBus(MotorsBusBase):
 
         return recv_id
 
-    @cached_property
+    @property
     def is_calibrated(self) -> bool:
         """Check if motors are calibrated."""
         return bool(self.calibration)
