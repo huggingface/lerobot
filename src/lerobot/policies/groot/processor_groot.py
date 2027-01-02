@@ -2052,11 +2052,8 @@ class GrootN17VLMEncodeStep(ProcessorStep):
             return None
         try:
             return get_safe_torch_device(self.device)
-        except (AssertionError, RuntimeError):
-            # A device serialized at train time (e.g. "cuda") may be unavailable
-            # when the processor is reloaded elsewhere (e.g. CPU-only eval), and
-            # this step is not in the standard device-override set. Fall back to
-            # the CPU path, which is bit-identical, instead of crashing.
+        except (RuntimeError, ValueError):
+            # On load only `device_processor` gets a new device, so the saved device type may be missing here.
             return None
 
     def _build_sample_images(
