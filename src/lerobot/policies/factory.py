@@ -146,14 +146,15 @@ class ProcessorConfigKwargs(TypedDict, total=False):
         postprocessor_config_filename: The filename for the postprocessor configuration.
         preprocessor_overrides: A dictionary of overrides for the preprocessor configuration.
         postprocessor_overrides: A dictionary of overrides for the postprocessor configuration.
-        dataset_stats: Dataset statistics for normalization.
+        dataset_stats: Dataset statistics for normalization. For multiple datasets, a list with the
+            statistics of each one, in the order of `dataset_index`.
     """
 
     preprocessor_config_filename: str | None
     postprocessor_config_filename: str | None
     preprocessor_overrides: dict[str, Any] | None
     postprocessor_overrides: dict[str, Any] | None
-    dataset_stats: dict[str, dict[str, torch.Tensor]] | None
+    dataset_stats: dict[str, dict[str, torch.Tensor]] | list[dict[str, dict[str, torch.Tensor]]] | None
     dataset_meta: Any | None
     trust_remote_code: bool
 
@@ -192,6 +193,9 @@ def make_pre_post_processors(
     if trust_remote_code != policy_cfg.trust_remote_code:
         policy_cfg = copy(policy_cfg)
         policy_cfg.trust_remote_code = trust_remote_code
+    dataset_stats = kwargs.get("dataset_stats")
+    if isinstance(dataset_stats, list):
+        raise NotImplementedError("Normalizing samples of multiple datasets is not supported yet.")
     if pretrained_path:
         preprocessor_config_filename = (
             kwargs.get("preprocessor_config_filename") or f"{POLICY_PREPROCESSOR_DEFAULT_NAME}.json"
@@ -203,7 +207,7 @@ def make_pre_post_processors(
             config=policy_cfg,
             pretrained_path=pretrained_path,
             revision=pretrained_revision,
-            dataset_stats=kwargs.get("dataset_stats"),
+            dataset_stats=dataset_stats,
             dataset_meta=kwargs.get("dataset_meta"),
             preprocessor_overrides=kwargs.get("preprocessor_overrides"),
             postprocessor_overrides=kwargs.get("postprocessor_overrides"),
@@ -227,7 +231,7 @@ def make_pre_post_processors(
     # function by naming convention (lazy import keeps optional dependencies optional).
     return _make_processors_from_policy_config(
         config=policy_cfg,
-        dataset_stats=kwargs.get("dataset_stats"),
+        dataset_stats=dataset_stats,
         dataset_meta=kwargs.get("dataset_meta"),
     )
 
