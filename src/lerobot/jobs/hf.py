@@ -97,7 +97,9 @@ def build_remote_config_file(cfg, repo_id: str, dest: Path, tags: list[str] | No
     # Don't pin the client's resolved device (e.g. "mps"); let the pod auto-detect its GPU.
     remote.policy.device = None
     # Drop any host-local dataset root; the pod resolves the dataset by repo_id.
-    remote.dataset.root = None
+    datasets = remote.dataset.datasets if isinstance(remote.dataset, MultiDatasetConfig) else [remote.dataset]
+    for dataset in datasets:
+        dataset.root = None
     if tags:
         existing = list(remote.policy.tags or [])
         remote.policy.tags = existing + [t for t in tags if t not in existing]
@@ -398,7 +400,6 @@ def submit_to_hf(cfg: TrainPipelineConfig) -> None:
             fresh_repo_id = build_repo_id(username, cfg.job_name or "train", now)
 
     cfg.validate()
-    assert not isinstance(cfg.dataset, MultiDatasetConfig)  # validate() rejects multiple datasets
 
     if cfg.is_reward_model_training:
         raise ValueError(
@@ -431,13 +432,15 @@ def submit_to_hf(cfg: TrainPipelineConfig) -> None:
     tags = resolve_job_tags(cfg.job.tags)
     # The dataset must be reachable from the pod for both fresh and resumed runs; a local-only
     # dataset is pushed PRIVATE here. Hoisted before the resume/fresh branch since it applies to both.
-    ensure_dataset_available(
-        cfg.dataset.repo_id,
-        api=api,
-        tags=tags,
-        root=cfg.dataset.root,
-        subfolder=cfg.dataset.subfolder,
-    )
+    datasets = cfg.dataset.datasets if isinstance(cfg.dataset, MultiDatasetConfig) else [cfg.dataset]
+    for dataset in datasets:
+        ensure_dataset_available(
+            dataset.repo_id,
+            api=api,
+            tags=tags,
+            root=dataset.root,
+            subfolder=dataset.subfolder,
+        )
 
     if fresh_repo_id is None:
         # Resuming (fresh_repo_id is only set for fresh runs): the model repo comes from the checkpoint.
