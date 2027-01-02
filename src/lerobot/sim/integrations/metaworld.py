@@ -24,6 +24,7 @@ from typing import Any
 import gymnasium as gym
 import metaworld
 import metaworld.policies as policies
+import mujoco
 import numpy as np
 from gymnasium import spaces
 
@@ -226,6 +227,9 @@ class MetaworldEnv(gym.Env):
         if seed is not None:
             self._env.seed(seed)
         raw_obs, info = self._env.reset(seed=seed)
+        # SawyerXYZEnv.reset() calls reset_model() twice without a trailing mj_forward,
+        # leaving data.xpos/data.site_xpos stale for the initial render (#5920).
+        mujoco.mj_forward(self._env.model, self._env.data)
 
         observation = self._format_raw_obs(raw_obs)
 
