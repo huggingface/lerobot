@@ -104,6 +104,8 @@ class MyCoolRobot(Robot):
 ```
 <!-- prettier-ignore-end -->
 
+A new robot or teleoperator inside the LeRobot repository must not import PyTorch when it loads, because some programs only drive a robot. `lerobot.lerobot_types`, `lerobot.configs` and `lerobot.processor`, for example, import it. `RobotAction` and `RobotObservation` are in `lerobot.robot_types`.
+
 ## Step 2: Define Observation and Action Features
 
 These two properties define the _interface contract_ between your robot and tools that consume it (such as data collection or learning pipelines).

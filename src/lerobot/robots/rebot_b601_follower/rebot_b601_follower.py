@@ -21,8 +21,8 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, cast
 
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
-from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.motors import MotorCalibration
+from lerobot.robot_types import RobotAction, RobotObservation
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _motorbridge_available, require_package

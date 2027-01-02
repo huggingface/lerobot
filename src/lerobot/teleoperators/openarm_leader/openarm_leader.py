@@ -17,8 +17,8 @@
 import logging
 import time
 
-from lerobot.lerobot_types import RobotAction
 from lerobot.motors import DamiaoMotorsBus, Motor, MotorCalibration, MotorNormMode, MotorState
+from lerobot.robot_types import RobotAction
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 
 from ..teleoperator import Teleoperator
