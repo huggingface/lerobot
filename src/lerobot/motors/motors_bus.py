@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import abc
 import logging
+import math
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -1048,6 +1049,8 @@ class SerialMotorsBus(MotorsBusBase):
             drive_mode = self._inverts_in_software(motor) and self.calibration[motor].drive_mode
             if max_ == min_:
                 raise ValueError(f"Invalid calibration for motor '{motor}': min and max are equal.")
+            if not math.isfinite(val):
+                raise ValueError(f"Goal for motor '{motor}' must be finite, got {val}.")
 
             if self.motors[motor].norm_mode is MotorNormMode.RANGE_M100_100:
                 val = -val if drive_mode else val
@@ -1060,7 +1063,9 @@ class SerialMotorsBus(MotorsBusBase):
             elif self.motors[motor].norm_mode is MotorNormMode.DEGREES:
                 mid = (min_ + max_) / 2
                 max_res = self.resolution(self._id_to_model(id_)) - 1
-                unnormalized_values[id_] = int((val * max_res / 360) + mid)
+                # Bounded to the calibrated range like the two range modes: a goal past a
+                # joint stop lands on the stop, and never on a step the encoder cannot count.
+                unnormalized_values[id_] = int(min(max_, max(min_, (val * max_res / 360) + mid)))
             else:
                 raise NotImplementedError
 
