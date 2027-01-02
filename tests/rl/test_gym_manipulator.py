@@ -18,6 +18,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import gymnasium as gym
+import numpy as np
 import pytest
 import torch
 
@@ -104,3 +105,50 @@ def test_record_packs_processed_gamepad_action(
     env.step.assert_called_once()
     torch.testing.assert_close(env.step.call_args.args[0], expected_action)
     assert teleop.action_features == original_features
+
+
+def test_gym_hil_does_not_replay_the_last_human_action_after_release() -> None:
+    """gym-hil applies the human action inside env.step, so LeRobot must not reuse the previous flag."""
+    observation = {
+        "agent_pos": np.zeros(18, dtype=np.float32),
+        "pixels": {"front": np.zeros((8, 8, 3), dtype=np.uint8)},
+    }
+    human_action = np.array([0.5, 0.0, 0.0, 1.0], dtype=np.float32)
+    button_held = iter([False, True, True, False, False])
+    sent_actions: list[list[float]] = []
+
+    def step(action: np.ndarray) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
+        held = next(button_held)
+        executed = human_action if held else np.asarray(action)
+        sent_actions.append(np.asarray(action).tolist())
+        return observation, 0.0, False, False, {"is_intervention": held, "teleop_action": executed}
+
+    env = Mock(spec=gym.Env)
+    env.reset.return_value = (observation, {})
+    env.step.side_effect = step
+    cfg = HILSerlRobotEnvConfig(name="gym_hil", fps=10, processor=HILSerlProcessorConfig(reset=None))
+    env_processor, action_processor = gym_manipulator.make_processors(env, None, cfg)
+
+    policy_action = torch.tensor([0.0, 0.0, 0.0, 1.0])
+    transition = gym_manipulator.reset_and_build_transition(env, env_processor, action_processor)
+    recorded_actions: list[torch.Tensor] = []
+    for _ in range(5):
+        transition = gym_manipulator.step_env_and_process_transition(
+            env=env,
+            transition=transition,
+            action=policy_action,
+            env_processor=env_processor,
+            action_processor=action_processor,
+        )
+        recorded_actions.append(
+            transition[gym_manipulator.TransitionKey.COMPLEMENTARY_DATA]["teleop_action"].cpu()
+        )
+
+    policy = [0.0, 0.0, 0.0, 1.0]
+    human = [0.5, 0.0, 0.0, 1.0]
+    assert sent_actions == [policy, policy, policy, policy, policy]
+    torch.testing.assert_close(recorded_actions[0], torch.tensor(policy))
+    torch.testing.assert_close(recorded_actions[1], torch.tensor(human))
+    torch.testing.assert_close(recorded_actions[2], torch.tensor(human))
+    torch.testing.assert_close(recorded_actions[3], torch.tensor(policy))
+    torch.testing.assert_close(recorded_actions[4], torch.tensor(policy))

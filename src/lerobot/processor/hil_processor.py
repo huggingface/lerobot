@@ -484,10 +484,15 @@ class InterventionActionProcessorStep(ProcessorStep):
         use_gripper: Whether to include the gripper in the teleoperated action.
         terminate_on_success: If True, automatically sets the `done` flag when a
                               `success` event is received.
+        override_action: If True, replace the policy action with the teleop action
+                         while an intervention is active. Set this to False for
+                         environments such as `gym_hil` that apply the human
+                         action inside `env.step` and report it afterwards.
     """
 
     use_gripper: bool = False
     terminate_on_success: bool = True
+    override_action: bool = True
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         """
@@ -519,8 +524,10 @@ class InterventionActionProcessorStep(ProcessorStep):
 
         new_transition = transition.copy()
 
-        # Override action if intervention is active
-        if is_intervention and teleop_action is not None:
+        # Override action if intervention is active. gym-hil already applied the
+        # human action on the previous env.step, so reusing that flag here would
+        # replay the last teleop action after the button is released.
+        if self.override_action and is_intervention and teleop_action is not None:
             if isinstance(teleop_action, dict):
                 # Convert teleop_action dict to tensor format
                 action_list = [
@@ -572,6 +579,7 @@ class InterventionActionProcessorStep(ProcessorStep):
         return {
             "use_gripper": self.use_gripper,
             "terminate_on_success": self.terminate_on_success,
+            "override_action": self.override_action,
         }
 
     def transform_features(
