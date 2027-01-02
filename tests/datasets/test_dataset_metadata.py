@@ -16,6 +16,8 @@
 """Contract tests for LeRobotDatasetMetadata."""
 
 import json
+import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -28,7 +30,7 @@ from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.feature_utils import create_empty_dataset_info
 from lerobot.datasets.io_utils import write_info
 from lerobot.datasets.storage import dataset_location
-from lerobot.datasets.utils import INFO_PATH
+from lerobot.datasets.utils import INFO_PATH, DatasetInfo
 from tests.fixtures.constants import DEFAULT_FPS, DUMMY_ROBOT_TYPE
 
 pytestmark = pytest.mark.dataset
@@ -310,6 +312,120 @@ def test_data_path_is_formattable(tmp_path):
 
     formatted = meta.data_path.format(chunk_index=0, file_index=0)
     assert "chunk" in formatted.lower() or "0" in formatted
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_template"),
+    [
+        ("data_path", "/tmp/outside/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"),
+        ("data_path", "../outside/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"),
+        ("data_path", "data/../../outside/file-{file_index:03d}.parquet"),
+        ("data_path", r"C:\outside\file-{file_index:03d}.parquet"),
+        ("data_path", r"..\outside\file-{file_index:03d}.parquet"),
+        ("video_path", "/tmp/outside/{video_key}/file-{file_index:03d}.mp4"),
+        ("video_path", "../outside/{video_key}/file-{file_index:03d}.mp4"),
+        ("video_path", "videos/../../outside/{video_key}/file-{file_index:03d}.mp4"),
+    ],
+)
+def test_dataset_info_rejects_unsafe_file_path_templates(field_name, bad_template):
+    """info.json path templates may not point outside the dataset root."""
+    info = {
+        "codebase_version": dataset_metadata_module.CODEBASE_VERSION,
+        "fps": DEFAULT_FPS,
+        "features": SIMPLE_FEATURES,
+        "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
+        "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
+    }
+    info[field_name] = bad_template
+
+    with pytest.raises(ValueError, match=field_name):
+        DatasetInfo.from_dict(info)
+
+
+@pytest.mark.parametrize("field_name", ["data_path", "video_path"])
+def test_metadata_init_rejects_unsafe_file_path_template_from_disk(tmp_path, field_name):
+    """Loading meta/info.json from disk rejects escaping path templates."""
+    root = tmp_path / "unsafe_ds"
+    info = {
+        "codebase_version": dataset_metadata_module.CODEBASE_VERSION,
+        "fps": DEFAULT_FPS,
+        "features": SIMPLE_FEATURES,
+        "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
+        "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
+    }
+    info[field_name] = "../outside/file-{file_index:03d}.parquet"
+    (root / "meta").mkdir(parents=True)
+    with open(root / INFO_PATH, "w") as f:
+        json.dump(info, f)
+
+    with pytest.raises(ValueError, match=field_name):
+        LeRobotDatasetMetadata("test/unsafe", root=root)
+
+
+def test_file_path_accessors_return_paths_inside_dataset_root(
+    tmp_path, lerobot_dataset_metadata_factory, info_factory
+):
+    """Valid templates still return the expected relative paths."""
+    info = info_factory(total_episodes=1, total_frames=10, total_tasks=1, use_videos=True)
+    root = tmp_path / "valid_ds"
+    meta = lerobot_dataset_metadata_factory(root=root, info=info)
+    video_key = meta.video_keys[0]
+
+    assert meta.get_data_file_path(0) == Path("data/chunk-000/file-000.parquet")
+    assert meta.get_video_file_path(0, video_key) == Path(f"videos/{video_key}/chunk-000/file-000.mp4")
+
+
+@pytest.mark.parametrize("field_name", ["data_path", "video_path"])
+def test_file_path_accessors_reject_unsafe_templates_after_init(
+    tmp_path, lerobot_dataset_metadata_factory, info_factory, field_name
+):
+    """Accessors still validate paths if metadata is mutated after construction."""
+    info = info_factory(total_episodes=1, total_frames=10, total_tasks=1, use_videos=True)
+    meta = lerobot_dataset_metadata_factory(root=tmp_path / "runtime_ds", info=info)
+
+    if field_name == "data_path":
+        meta.info.data_path = "../outside/file-{file_index:03d}.parquet"
+        with pytest.raises(ValueError, match="data_path"):
+            meta.get_data_file_path(0)
+    else:
+        meta.info.video_path = "../outside/{video_key}/file-{file_index:03d}.mp4"
+        with pytest.raises(ValueError, match="video_path"):
+            meta.get_video_file_path(0, meta.video_keys[0])
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="symlink creation requires elevated privileges on Windows"
+)
+def test_file_path_accessors_allow_hub_cache_symlinks(
+    tmp_path, lerobot_dataset_metadata_factory, info_factory
+):
+    """Hub cache snapshots link files to blobs outside the snapshot root."""
+    info = info_factory(total_episodes=1, total_frames=10, total_tasks=1, use_videos=True)
+    cache = tmp_path / "hub_cache"
+    root = cache / "snapshots" / "abc"
+    meta = lerobot_dataset_metadata_factory(root=root, info=info)
+
+    data_rel = meta.get_data_file_path(0)
+    data_link = root / data_rel
+    data_link.parent.mkdir(parents=True)
+    data_blob = cache / "blobs" / "data0"
+    data_blob.parent.mkdir(parents=True)
+    data_blob.write_bytes(b"data")
+    data_link.symlink_to(os.path.relpath(data_blob, data_link.parent))
+
+    video_key = meta.video_keys[0]
+    video_rel = meta.get_video_file_path(0, video_key)
+    video_link = root / video_rel
+    video_link.parent.mkdir(parents=True)
+    video_blob = cache / "blobs" / "video0"
+    video_blob.write_bytes(b"video")
+    video_link.symlink_to(os.path.relpath(video_blob, video_link.parent))
+
+    assert meta.get_data_file_path(0) == data_rel
+    assert meta.get_video_file_path(0, video_key) == video_rel
+    assert data_link.resolve() == data_blob.resolve()
+    assert video_link.resolve() == video_blob.resolve()
+    assert not data_link.resolve().is_relative_to(root.resolve())
 
 
 # ── Task management ──────────────────────────────────────────────────

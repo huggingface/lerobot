@@ -20,7 +20,7 @@ import json
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -189,6 +189,19 @@ LEGACY_EPISODES_STATS_PATH = "meta/episodes_stats.jsonl"
 LEGACY_TASKS_PATH = "meta/tasks.jsonl"
 
 
+def _validate_dataset_path_template(path: str, *, field_name: str) -> None:
+    """Reject absolute file paths and parent-directory segments."""
+    if not path:
+        raise ValueError(f"{field_name} must be a non-empty relative path, got {path!r}.")
+
+    posix_path = PurePosixPath(path.replace("\\", "/"))
+    windows_path = PureWindowsPath(path)
+    if posix_path.is_absolute() or windows_path.is_absolute() or windows_path.drive or windows_path.root:
+        raise ValueError(f"{field_name}={path!r} must be a relative path inside the dataset root.")
+    if ".." in posix_path.parts:
+        raise ValueError(f"{field_name}={path!r} must not contain '..' path segments.")
+
+
 @dataclass
 class DatasetInfo:
     """Typed representation of the ``meta/info.json`` file for a LeRobot dataset.
@@ -244,6 +257,10 @@ class DatasetInfo:
             raise ValueError(f"data_files_size_in_mb must be positive, got {self.data_files_size_in_mb}")
         if self.video_files_size_in_mb <= 0:
             raise ValueError(f"video_files_size_in_mb must be positive, got {self.video_files_size_in_mb}")
+
+        _validate_dataset_path_template(self.data_path, field_name="data_path")
+        if self.video_path is not None:
+            _validate_dataset_path_template(self.video_path, field_name="video_path")
 
     def to_dict(self) -> dict:
         """Return a JSON-serialisable dict.

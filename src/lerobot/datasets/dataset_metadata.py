@@ -53,6 +53,7 @@ from .storage import DEFAULT_STORAGE_FORMAT, dataset_location
 from .utils import (
     DEFAULT_EPISODES_PATH,
     MissingVersionTagError,
+    _validate_dataset_path_template,
     check_version_compatibility,
     get_safe_version,
     has_legacy_hub_download_metadata,
@@ -336,6 +337,11 @@ class LeRobotDatasetMetadata:
         """Codebase version used to create this dataset."""
         return packaging.version.parse(self.info.codebase_version)
 
+    def _validate_file_path(self, fpath: str, *, field_name: str) -> Path:
+        """Validate a formatted dataset file path and return it as a relative path."""
+        _validate_dataset_path_template(fpath, field_name=field_name)
+        return Path(fpath)
+
     def get_data_file_path(self, ep_index: int) -> Path:
         """Return the relative parquet file path for the given episode index.
 
@@ -347,6 +353,7 @@ class LeRobotDatasetMetadata:
 
         Raises:
             IndexError: If ``ep_index`` is out of range.
+            ValueError: If the formatted path leaves the dataset root.
         """
         if self.episodes is None:
             self.episodes = load_episodes(self.root)
@@ -358,7 +365,7 @@ class LeRobotDatasetMetadata:
         chunk_idx = ep["data/chunk_index"]
         file_idx = ep["data/file_index"]
         fpath = self.data_path.format(chunk_index=chunk_idx, file_index=file_idx)
-        return Path(fpath)
+        return self._validate_file_path(fpath, field_name="data_path")
 
     def get_video_file_path(self, ep_index: int, vid_key: str) -> Path:
         """Return the relative video file path for the given episode and video key.
@@ -373,7 +380,8 @@ class LeRobotDatasetMetadata:
 
         Raises:
             IndexError: If ``ep_index`` is out of range.
-            ValueError: If the dataset stores no videos (no ``video_path`` template).
+            ValueError: If the dataset stores no videos (no ``video_path`` template),
+                or if the formatted path leaves the dataset root.
         """
         if self.episodes is None:
             self.episodes = load_episodes(self.root)
@@ -388,7 +396,7 @@ class LeRobotDatasetMetadata:
         if video_path_template is None:
             raise ValueError(f"Dataset '{self.repo_id}' has no video_path template: it stores no videos.")
         fpath = video_path_template.format(video_key=vid_key, chunk_index=chunk_idx, file_index=file_idx)
-        return Path(fpath)
+        return self._validate_file_path(fpath, field_name="video_path")
 
     @property
     def storage_format(self) -> str:
@@ -748,7 +756,11 @@ class LeRobotDatasetMetadata:
         for key in video_keys:
             feature = self.info.features[key]
             existing = feature.get("info") or {}
-            video_path = self.root / video_path_template.format(video_key=key, chunk_index=0, file_index=0)
+            video_rel_path = self._validate_file_path(
+                video_path_template.format(video_key=key, chunk_index=0, file_index=0),
+                field_name="video_path",
+            )
+            video_path = self.root / video_rel_path
             new_info = get_video_info(video_path, video_encoder=video_encoder)
             # Drop preserved keys so the existing values win on merge.
             new_info = {k: v for k, v in new_info.items() if k not in preserve_set}
