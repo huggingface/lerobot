@@ -232,7 +232,9 @@ def make_train_eval_datasets(
 ) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
     """Create train and optional eval datasets by splitting episodes based on eval_split.
 
-    The last ceil(n_episodes * eval_split) episodes per task are held out for evaluation.
+    The split holds out the last ceil(n * eval_split) of each task's n selected episodes, not a random
+    sample. It uses episode-index order by default, or the filtered ``dataset.episodes`` order when
+    provided. With the default order, evaluation can overrepresent later recording blocks.
     If eval_split == 0.0, returns (full_dataset, None).
     """
     full_dataset = make_dataset(cfg)
@@ -263,7 +265,7 @@ def make_train_eval_datasets(
 
     logger.info(
         f"Train/eval split: {len(train_episodes)} train, {len(eval_episodes)} eval "
-        f"(eval_split={cfg.dataset.eval_split}, {len(task_to_episodes)} tasks)"
+        f"(eval_split={cfg.dataset.eval_split}, {len(task_to_episodes)} tasks; eval = the last episodes of each task)"
     )
 
     delta_timestamps = resolve_delta_timestamps(cfg.trainable_config, full_dataset.meta, cfg.rename_map)
