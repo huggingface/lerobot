@@ -15,14 +15,17 @@
 # limitations under the License.
 
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+import lerobot.robots.so_follower.so_follower as so_follower_module
 from lerobot.robots.so_follower import (
     SO100Follower,
     SO100FollowerConfig,
 )
+from lerobot.utils.joint_timestamp_buffer import JointTimestampBuffer
 
 
 def _make_bus_mock() -> MagicMock:
@@ -162,3 +165,72 @@ def test_configure_writes_position_pid_coefficients():
     bus_mock.write.assert_any_call("P_Coefficient", "shoulder_pan", 32)
     bus_mock.write.assert_any_call("I_Coefficient", "shoulder_pan", 1)
     bus_mock.write.assert_any_call("D_Coefficient", "shoulder_pan", 16)
+
+
+def test_get_observation_eye_hand_sync(follower):
+    # With eye_hand_sync=True, use read_latest_with_timestamp to get the frame and its capture timestamp.
+    cam = MagicMock(name="CameraMock")
+    cam.height, cam.width = 480, 640
+    cam.read_latest_with_timestamp.return_value = ("frame", 12345.0)
+    follower.cameras = {"wrist": cam}
+    follower.config.eye_hand_sync = True
+    follower.connect()
+
+    obs = follower.get_observation()
+
+    cam.read_latest_with_timestamp.assert_called_once()
+    cam.read_latest.assert_not_called()
+    assert "wrist" in obs
+    # The paired joint angles are still present in the observation.
+    expected_state_keys = {f"{m}.pos" for m in follower.bus.motors}
+    assert expected_state_keys <= set(obs)
+
+
+def test_get_observation_default_no_sync(follower):
+    # Default (eye_hand_sync=False) keeps the original read_latest path without timestamp pairing.
+    cam = MagicMock(name="CameraMock")
+    cam.height, cam.width = 480, 640
+    cam.read_latest.return_value = "frame"
+    follower.cameras = {"wrist": cam}
+    follower.connect()
+
+    obs = follower.get_observation()
+
+    cam.read_latest.assert_called_once()
+    cam.read_latest_with_timestamp.assert_not_called()
+    assert "wrist" in obs
+
+
+def test_get_observation_eye_hand_sync_is_camera_order_independent(follower, monkeypatch):
+    # Regression test: the shared joint state must be determined by the camera capture
+    # timestamps themselves (median reference), not by camera declaration order.
+    def _make_cam(name, timestamp):
+        cam = MagicMock(name=name)
+        cam.height, cam.width = 480, 640
+        cam.read_latest_with_timestamp.return_value = (f"{name}_frame", timestamp)
+        return cam
+
+    # Joint samples at 10.000 s (value 0) and 10.040 s (value 1). Camera timestamps
+    # 10.018 s and 10.021 s straddle the midpoint: picking either camera directly selects
+    # a different joint sample, while the median (10.0195 s) is nearest to the 10.000 s one.
+    joints_early = dict.fromkeys(follower.bus.motors, 0)
+    joints_late = dict.fromkeys(follower.bus.motors, 1)
+    timestamps = {"wrist": 10.018, "front": 10.021}
+
+    follower.config.eye_hand_sync = True
+    follower.connect()
+    # Pin the freshly read joint timestamp far from the synthetic camera timestamps.
+    monkeypatch.setattr(so_follower_module, "time", SimpleNamespace(perf_counter=lambda: 20.0))
+
+    results = []
+    for order in (("wrist", "front"), ("front", "wrist")):
+        follower._joint_timestamp_buffer = JointTimestampBuffer()
+        follower._joint_timestamp_buffer.append(10.000, joints_early)
+        follower._joint_timestamp_buffer.append(10.040, joints_late)
+        cams = {name: _make_cam(name, ts) for name, ts in timestamps.items()}
+        follower.cameras = {name: cams[name] for name in order}
+        results.append(follower.get_observation())
+
+    assert results[0] == results[1]
+    for motor in follower.bus.motors:
+        assert results[0][f"{motor}.pos"] == 0

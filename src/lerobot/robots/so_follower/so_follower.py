@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import logging
+import statistics
 import time
 from functools import cached_property
 
@@ -26,6 +27,7 @@ from lerobot.motors import (
     SerialMotorsBus,
 )
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.joint_timestamp_buffer import JointTimestampBuffer
 
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
@@ -83,6 +85,7 @@ class SOFollower(Robot):
             calibration=self.calibration,
         )
         self.cameras = make_cameras_from_configs(config.cameras)
+        self._joint_timestamp_buffer = JointTimestampBuffer()
 
     @property
     def _motors_ft(self) -> dict[str, type]:
@@ -165,6 +168,9 @@ class SOFollower(Robot):
 
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
+        if self.config.eye_hand_sync:
+            return self._get_observation_eye_hand_sync()
+
         # Read arm position
         start = time.perf_counter()
         obs_dict = self.bus.sync_read("Present_Position", num_retry=self.config.num_read_retries)
@@ -185,6 +191,48 @@ class SOFollower(Robot):
                 obs_dict[f"{cam_key}_depth"] = cam.read_latest_depth()
                 dt_ms = (time.perf_counter() - start) * 1e3
                 logger.debug(f"{self} read {cam_key} depth: {dt_ms:.1f}ms")
+
+        return obs_dict
+
+    def _get_observation_eye_hand_sync(self) -> RobotObservation:
+        """Return an observation with joint angles paired to each camera frame's capture time.
+
+        Camera frames are grabbed asynchronously and are therefore "stale" by a few
+        tens of ms, while joint angles are read over the real-time bus in ~1ms. To
+        eliminate this eye-hand offset, we keep a ring buffer of ``(timestamp, joints)``
+        and look up the joint angles nearest to the reference capture timestamp (the
+        median of the RGB cameras' capture timestamps).
+        """
+        # Read joint angles and record their timestamp.
+        joints = self.bus.sync_read("Present_Position", num_retry=self.config.num_read_retries)
+        t_state = time.perf_counter()
+        self._joint_timestamp_buffer.append(t_state, joints)
+
+        # Read camera frames (with their capture timestamps).
+        obs_dict = {}
+        frame_timestamps: list[float] = []
+        for cam_key, cam in self.cameras.items():
+            if getattr(cam, "use_rgb", True):
+                frame, t_frame = cam.read_latest_with_timestamp()
+                obs_dict[cam_key] = frame
+                frame_timestamps.append(t_frame)
+
+            if isinstance(cam, DepthCamera) and cam.use_depth:
+                obs_dict[f"{cam_key}_depth"] = cam.read_latest_depth()
+
+        # The observation carries a single shared joint state, so pair it with the nearest
+        # joint sample for one reference time. Use the median of the RGB capture timestamps:
+        # it is independent of camera declaration order and minimizes the total offset to
+        # all cameras.
+        reference_timestamp = statistics.median(frame_timestamps) if frame_timestamps else None
+
+        # Pair joint angles to the reference capture timestamp.
+        matched_joints = (
+            self._joint_timestamp_buffer.get_nearest(reference_timestamp)
+            if reference_timestamp is not None
+            else joints
+        )
+        obs_dict.update({f"{motor}.pos": val for motor, val in matched_joints.items()})
 
         return obs_dict
 
