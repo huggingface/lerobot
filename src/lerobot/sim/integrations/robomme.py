@@ -128,7 +128,11 @@ class RoboMMEGymEnv(gym.Env):
             episode_idx=self._episode_idx,
             max_steps=self._max_steps,
         )
-        obs, info = self._env.reset()
+        try:
+            obs, info = self._env.reset()
+        except BaseException:
+            self.close()
+            raise
         self._last_raw_obs = obs
         task_goal = info.get("task_goal")
         if isinstance(task_goal, list | tuple):
@@ -146,6 +150,8 @@ class RoboMMEGymEnv(gym.Env):
         self._last_raw_obs = None
 
     def step(self, action):
+        if self._env is None:
+            raise RuntimeError("RoboMMEGymEnv must be reset before calling step().")
         obs, reward, terminated, truncated, info = self._env.step(action)
         self._last_raw_obs = obs
 
@@ -164,9 +170,9 @@ class RoboMMEGymEnv(gym.Env):
         if self._last_raw_obs is None:
             return np.zeros((256, 256, 3), dtype=np.uint8)
         front = self._last_raw_obs.get("front_rgb_list")
-        if front is None:
+        if front is None or (isinstance(front, list | tuple) and len(front) == 0):
             return np.zeros((256, 256, 3), dtype=np.uint8)
-        frame = front[-1] if isinstance(front, list) else front
+        frame = front[-1] if isinstance(front, list | tuple) else front
         return np.asarray(frame, dtype=np.uint8)
 
     def _convert_obs(self, obs: dict) -> dict:
@@ -250,13 +256,19 @@ def env_fns(
     comma-separated list (e.g. "PickXtimes,BinFill,StopCube"). Each task
     becomes its own suite in the returned mapping.
     """
-    if not isinstance(n_envs, int) or n_envs <= 0:
+    if isinstance(n_envs, bool) or not isinstance(n_envs, int) or n_envs <= 0:
         raise ValueError(f"n_envs must be a positive int; got {n_envs}.")
+    if isinstance(episode_length, bool) or not isinstance(episode_length, int) or episode_length <= 0:
+        raise ValueError(f"episode_length must be a positive int; got {episode_length}.")
 
     if task_ids is None:
         task_ids = [0]
+    elif len(task_ids) == 0:
+        raise ValueError("`task_ids` must contain at least one task id.")
 
     task_names = [t.strip() for t in task.split(",") if t.strip()]
+    if not task_names:
+        raise ValueError("`task` must contain at least one RoboMME task name.")
     return {
         task_name: {
             task_id: _make_env_fns(

@@ -103,34 +103,42 @@ class RoboLabVectorEnv(gym.vector.VectorEnv):
 
         # RoboLab writes each env's config to its output directory; close() removes it.
         self._output_dir = tempfile.mkdtemp(prefix="lerobot-robolab-")
-        robolab.constants.set_output_dir(self._output_dir)
-        if task not in gym.registry:
-            auto_register_droid_envs(task=task, cameras=getattr(camera_presets, cameras))
-        env_cfg = parse_env_cfg(task, device="cuda:0", seed=CREATION_SEED, num_envs=num_envs, use_fabric=True)
-        # No HDF5 recordings: LeRobot records episodes itself.
-        env_cfg.recorders = None
-        self.env, env_cfg = create_env(env_cfg, instruction_type=instruction_type)
-        self.task_description = instruction_text(env_cfg.instruction)
-        self.num_envs = num_envs
-        self.metadata = {"autoreset_mode": gym.vector.AutoresetMode.DISABLED, "render_fps": CONTROL_FPS}
-        self._max_episode_steps = int(self.env.max_episode_length)
-        self._image_size = (
-            (observation_height, observation_width) if observation_height and observation_width else None
-        )
-        self._cameras = list(self.env.observation_manager.active_terms["image_obs"])
-        native = self.env.scene[self._cameras[0]].cfg
-        height, width = self._image_size or (int(native.height), int(native.width))
-        self.single_observation_space = spaces.Dict(
-            {
-                "pixels": spaces.Dict(
-                    {name: spaces.Box(0, 255, (height, width, 3), np.uint8) for name in self._cameras}
-                ),
-                "agent_pos": spaces.Box(-np.inf, np.inf, (len(JOINT_NAMES),), np.float32),
-            }
-        )
-        self.single_action_space = spaces.Box(-np.inf, np.inf, (len(JOINT_NAMES),), np.float32)
-        self.observation_space = batch_space(self.single_observation_space, num_envs)
-        self.action_space = batch_space(self.single_action_space, num_envs)
+        self.env: Any = None
+        self._closed = False
+        try:
+            robolab.constants.set_output_dir(self._output_dir)
+            if task not in gym.registry:
+                auto_register_droid_envs(task=task, cameras=getattr(camera_presets, cameras))
+            env_cfg = parse_env_cfg(
+                task, device="cuda:0", seed=CREATION_SEED, num_envs=num_envs, use_fabric=True
+            )
+            # No HDF5 recordings: LeRobot records episodes itself.
+            env_cfg.recorders = None
+            self.env, env_cfg = create_env(env_cfg, instruction_type=instruction_type)
+            self.task_description = instruction_text(env_cfg.instruction)
+            self.num_envs = num_envs
+            self.metadata = {"autoreset_mode": gym.vector.AutoresetMode.DISABLED, "render_fps": CONTROL_FPS}
+            self._max_episode_steps = int(self.env.max_episode_length)
+            self._image_size = (
+                (observation_height, observation_width) if observation_height and observation_width else None
+            )
+            self._cameras = list(self.env.observation_manager.active_terms["image_obs"])
+            native = self.env.scene[self._cameras[0]].cfg
+            height, width = self._image_size or (int(native.height), int(native.width))
+            self.single_observation_space = spaces.Dict(
+                {
+                    "pixels": spaces.Dict(
+                        {name: spaces.Box(0, 255, (height, width, 3), np.uint8) for name in self._cameras}
+                    ),
+                    "agent_pos": spaces.Box(-np.inf, np.inf, (len(JOINT_NAMES),), np.float32),
+                }
+            )
+            self.single_action_space = spaces.Box(-np.inf, np.inf, (len(JOINT_NAMES),), np.float32)
+            self.observation_space = batch_space(self.single_observation_space, num_envs)
+            self.action_space = batch_space(self.single_action_space, num_envs)
+        except BaseException:
+            self.close()
+            raise
 
     def _observation(self, obs: dict[str, Any]) -> dict[str, Any]:
         """Return batched NumPy observations from Isaac Lab's CUDA tensors."""
@@ -179,8 +187,15 @@ class RoboLabVectorEnv(gym.vector.VectorEnv):
 
     def close(self, **kwargs: Any) -> None:
         """Close the task's world; the Kit app stays up for the next task."""
-        self.env.close()
-        shutil.rmtree(self._output_dir, ignore_errors=True)
+        if self._closed:
+            return
+        self._closed = True
+        env, self.env = self.env, None
+        try:
+            if env is not None:
+                env.close()
+        finally:
+            shutil.rmtree(self._output_dir, ignore_errors=True)
 
 
 def vector_env_fns(
@@ -200,6 +215,8 @@ def vector_env_fns(
         instruction_type: Which of each task's instructions to give: ``default``, ``vague`` or ``specific``.
         observation_height, observation_width: Resize camera frames on the GPU to this size; native if unset.
     """
+    if isinstance(n_envs, bool) or not isinstance(n_envs, int) or n_envs <= 0:
+        raise ValueError(f"n_envs must be a positive int; got {n_envs}.")
     known = _task_metadata()
     names = [name.strip() for name in task.split(",") if name.strip()] or sorted(known)
     unknown = [name for name in names if name not in known]

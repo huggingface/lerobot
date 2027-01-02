@@ -207,3 +207,65 @@ def test_robomme_env_fns_multi_task():
     result = env_fns(task="PickXtimes,BinFill,StopCube", n_envs=1)
 
     assert set(result.keys()) == {"PickXtimes", "BinFill", "StopCube"}
+
+
+def test_step_before_reset_or_after_close_raises_runtime_error(robomme_stub):
+    env = RoboMMEGymEnv(task="PickXtimes")
+    with pytest.raises(RuntimeError, match="reset"):
+        env.step(np.zeros(8, dtype=np.float32))
+
+    env.reset()
+    env.close()
+    with pytest.raises(RuntimeError, match="reset"):
+        env.step(np.zeros(8, dtype=np.float32))
+
+
+def test_reset_failure_closes_newly_created_simulator(monkeypatch):
+    import sys
+
+    class FailingResetBuilder:
+        def __init__(self, **kwargs):
+            self.created = []
+
+        def make_env_for_episode(self, episode_idx: int, max_steps: int):
+            sim = MagicMock()
+            sim.reset.side_effect = RuntimeError("sapien reset failed")
+            self.created.append(sim)
+            return sim
+
+    stub = ModuleType("robomme")
+    wstub = ModuleType("robomme.env_record_wrapper")
+    builder = FailingResetBuilder()
+    wstub.BenchmarkEnvBuilder = lambda **kw: builder
+    stub.env_record_wrapper = wstub
+    monkeypatch.setitem(sys.modules, "robomme", stub)
+    monkeypatch.setitem(sys.modules, "robomme.env_record_wrapper", wstub)
+
+    env = RoboMMEGymEnv(task="PickXtimes")
+    with pytest.raises(RuntimeError, match="sapien reset failed"):
+        env.reset()
+    assert len(builder.created) == 1
+    builder.created[0].close.assert_called_once_with()
+    assert env._env is None
+
+
+def test_render_handles_empty_front_rgb_list():
+    env = RoboMMEGymEnv.__new__(RoboMMEGymEnv)
+    env._last_raw_obs = {"front_rgb_list": []}
+    frame = env.render()
+    assert frame.shape == (256, 256, 3)
+    assert frame.dtype == np.uint8
+    assert np.all(frame == 0)
+
+
+@pytest.mark.parametrize("bad_n_envs", [0, -1, True, False])
+def test_env_fns_rejects_invalid_n_envs_and_empty_task(bad_n_envs):
+    with pytest.raises(ValueError, match="n_envs"):
+        env_fns(task="PickXtimes", n_envs=bad_n_envs)
+
+    with pytest.raises(ValueError, match="task"):
+        env_fns(task="   ", n_envs=1)
+    with pytest.raises(ValueError, match="task_ids"):
+        env_fns(task="PickXtimes", n_envs=1, task_ids=[])
+    with pytest.raises(ValueError, match="episode_length"):
+        env_fns(task="PickXtimes", n_envs=1, episode_length=0)
