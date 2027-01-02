@@ -346,6 +346,11 @@ class EO1QwenProcessorStep(ComplementaryDataProcessorStep):
         complementary_data["mm_token_type_ids"] = inputs["mm_token_type_ids"]
         complementary_data["state_token_id"] = self._state_token_id
         complementary_data["action_token_id"] = self._action_token_id
+        # Counted from the end: in a longer prompt only the start moves. Rows with right padding can differ.
+        action_tokens = inputs["input_ids"] == self._action_token_id
+        counts = action_tokens.flip(1).int().argmax(dim=1).unique()
+        if len(counts) == 1:
+            complementary_data["tokens_after_actions"] = counts.item()
         if has_text_targets:
             complementary_data["text_labels"] = _targeted_assistant_labels(
                 self._processor.tokenizer,
