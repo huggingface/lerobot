@@ -34,7 +34,7 @@ import os
 import shutil
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -149,8 +149,8 @@ def _atomic_path(path: Path) -> Iterator[Path]:
         temporary_path = Path(temporary.name)
     try:
         yield temporary_path
-        # Flush the completed file before publishing it.
-        with temporary_path.open("rb") as written:
+        # Open read-write without truncating so os.fsync works on Windows as well as POSIX.
+        with temporary_path.open("r+b") as written:
             os.fsync(written.fileno())
         os.replace(temporary_path, path)
     finally:
@@ -665,48 +665,61 @@ def merge_scores(
     reference_metadata = dict(reference.metadata)
     reference_metadata.pop(_DATASET_KEY)
     # Score files hold one row group per episode, so each episode is copied without rescanning files.
+    # Keep validated readers open through the copy so a concurrent replacement cannot mix files.
     episode_row_groups: dict[int, tuple[pq.ParquetFile, int]] = {}
-    for part, path, schema in zip(names, paths, schemas, strict=True):
-        metadata = dict(schema.metadata)
-        identity = json.loads(metadata.pop(_DATASET_KEY))
-        if (
-            identity["repo_id"] != dataset.repo_id
-            or identity["total_episodes"] > dataset.meta.total_episodes
-            or identity["total_frames"] > dataset.meta.total_frames
-        ):
-            raise ValueError(f"Score {part!r} no longer aligns with this dataset; score it again")
-        _validate_rows_match_episodes(dataset, part, pq.read_table(path, columns=list(RESERVED_COLUMNS)))
-        if not schema.equals(reference, check_metadata=False) or metadata != reference_metadata:
-            raise ValueError(f"Score {part!r} has different columns or info than {names[0]!r}")
-        parquet_file = pq.ParquetFile(path)
-        row_groups = {}
-        for row_group in range(parquet_file.num_row_groups):
-            episodes = np.unique(
-                parquet_file.read_row_group(row_group, columns=["episode_index"]).column(0).to_numpy()
-            )
-            if episodes.size != 1 or int(episodes[0]) in row_groups:
-                raise ValueError(f"Score {part!r} does not hold one row group per episode; score it again")
-            row_groups[int(episodes[0])] = (parquet_file, row_group)
-        shared = sorted(set(row_groups) & set(episode_row_groups))
-        if shared:
-            raise ValueError(f"Score {part!r} repeats episodes of earlier scores: {shared}")
-        episode_row_groups.update(row_groups)
+    with ExitStack() as stack:
+        for part, path, schema in zip(names, paths, schemas, strict=True):
+            metadata = dict(schema.metadata)
+            identity = json.loads(metadata.pop(_DATASET_KEY))
+            if (
+                identity["repo_id"] != dataset.repo_id
+                or identity["total_episodes"] > dataset.meta.total_episodes
+                or identity["total_frames"] > dataset.meta.total_frames
+            ):
+                raise ValueError(f"Score {part!r} no longer aligns with this dataset; score it again")
+            parquet_file = stack.enter_context(pq.ParquetFile(path))
+            _validate_rows_match_episodes(dataset, part, parquet_file.read(columns=list(RESERVED_COLUMNS)))
+            if not schema.equals(reference, check_metadata=False) or metadata != reference_metadata:
+                raise ValueError(f"Score {part!r} has different columns or info than {names[0]!r}")
+            row_groups = {}
+            for row_group in range(parquet_file.num_row_groups):
+                episodes = np.unique(
+                    parquet_file.read_row_group(row_group, columns=["episode_index"]).column(0).to_numpy()
+                )
+                if episodes.size != 1 or int(episodes[0]) in row_groups:
+                    raise ValueError(
+                        f"Score {part!r} does not hold one row group per episode; score it again"
+                    )
+                row_groups[int(episodes[0])] = (parquet_file, row_group)
+            shared = sorted(set(row_groups) & set(episode_row_groups))
+            if shared:
+                raise ValueError(f"Score {part!r} repeats episodes of earlier scores: {shared}")
+            episode_row_groups.update(row_groups)
 
-    # The merged file describes the current dataset, including any appended episodes.
-    identity = json.loads(reference.metadata[_DATASET_KEY])
-    identity.update(
-        revision=dataset.revision,
-        total_episodes=int(dataset.meta.total_episodes),
-        total_frames=int(dataset.meta.total_frames),
-    )
-    reference_metadata[_DATASET_KEY] = _canonical_json(identity, label="dataset identity").encode()
-    reference = reference.with_metadata(reference_metadata)
+        # The merged file describes the current dataset, including any appended episodes.
+        identity = json.loads(reference.metadata[_DATASET_KEY])
+        identity.update(
+            revision=dataset.revision,
+            total_episodes=int(dataset.meta.total_episodes),
+            total_frames=int(dataset.meta.total_frames),
+        )
+        reference_metadata[_DATASET_KEY] = _canonical_json(identity, label="dataset identity").encode()
+        reference = reference.with_metadata(reference_metadata)
 
-    tables = (
-        parquet_file.read_row_group(row_group).replace_schema_metadata(reference.metadata)
-        for parquet_file, row_group in (episode_row_groups[index] for index in sorted(episode_row_groups))
-    )
-    _write_episode_tables(output_path, reference, tables)
+        def _iter_tables() -> Iterator[pa.Table]:
+            # Close all readers on exhaustion so _atomic_path can replace an input file on Windows.
+            try:
+                for index in sorted(episode_row_groups):
+                    parquet_file, row_group = episode_row_groups[index]
+                    yield parquet_file.read_row_group(row_group).replace_schema_metadata(reference.metadata)
+            finally:
+                stack.close()
+
+        tables = _iter_tables()
+        try:
+            _write_episode_tables(output_path, reference, tables)
+        finally:
+            tables.close()
     logger.info("Published the merged score %r to %s", name, output_path)
 
 
