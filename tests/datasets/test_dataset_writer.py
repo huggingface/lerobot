@@ -15,6 +15,7 @@
 # limitations under the License.
 """Contract tests for DatasetWriter."""
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -306,3 +307,29 @@ def test_finalize_then_read_roundtrip(tmp_path):
     for i in range(5):
         item = dataset[i]
         assert torch.allclose(item["state"], known_states[i], atol=1e-5)
+
+
+def test_resume_rejects_data_path_outside_dataset_root(tmp_path: Path) -> None:
+    root = tmp_path / "source"
+    outside = tmp_path / "outside.parquet"
+    dataset = LeRobotDataset.create(
+        DUMMY_REPO_ID,
+        root=root,
+        fps=DEFAULT_FPS,
+        use_videos=False,
+        features={"state": {"dtype": "float32", "shape": (1,), "names": None}},
+    )
+    dataset.add_frame({"state": np.array([0], dtype=np.float32), "task": "pick"})
+    dataset.save_episode()
+    dataset.finalize()
+
+    info_path = root / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["data_path"] = str(outside)
+    info_path.write_text(json.dumps(info))
+
+    resumed = LeRobotDataset.resume(DUMMY_REPO_ID, root=root)
+    resumed.add_frame({"state": np.array([1], dtype=np.float32), "task": "pick"})
+    with pytest.raises(ValueError, match="outside the dataset root"):
+        resumed.save_episode()
+    assert not outside.exists()
