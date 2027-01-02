@@ -17,6 +17,7 @@
 
 import json
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -40,15 +41,16 @@ from lerobot.datasets.dataset_tools import (
     merge_datasets,
     modify_features,
     modify_tasks,
+    recompute_stats,
     reencode_dataset,
     remove_feature,
     split_dataset,
 )
-from lerobot.datasets.io_utils import load_episodes, load_info
+from lerobot.datasets.io_utils import load_episodes, load_info, load_stats
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from tests.datasets.test_video_encoding import require_h264, require_hevc, require_libsvtav1
 from tests.fixtures.constants import DEFAULT_FPS, DUMMY_DEPTH_FEATURES, DUMMY_DEPTH_KEY, DUMMY_REPO_ID
-from tests.fixtures.dataset_factories import add_frames
+from tests.fixtures.dataset_factories import LeRobotDatasetFactory, add_frames
 
 pytestmark = pytest.mark.dataset
 
@@ -708,6 +710,106 @@ def test_complex_workflow_integration(sample_dataset, tmp_path):
     assert len(merged) == 40
     sample_item = merged[0]
     assert "reward" in sample_item
+
+
+def test_recompute_stats_projects_numeric_columns(
+    sample_dataset: LeRobotDataset, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only request numeric columns present in each shard, leaving image stats intact."""
+    (path,) = (sample_dataset.root / "data").glob("*/*.parquet")
+    table = pq.read_table(path)
+    first_episode = table["episode_index"].to_numpy() == 0
+    pq.write_table(table.filter(first_episode), path)
+    pq.write_table(table.filter(~first_episode).drop(["action"]), path.with_name("file-001.parquet"))
+
+    requests: list[set[str]] = []
+
+    def track_columns(read: Callable) -> Callable:
+        def tracked(source, columns=None, **kwargs):
+            assert columns is not None, "Reading all Parquet columns would load embedded images"
+            requests.append(set(columns))
+            return read(source, columns=columns, **kwargs)
+
+        return tracked
+
+    # Cover direct Parquet reads and the read_table path used by pandas.
+    monkeypatch.setattr(pq.ParquetFile, "read", track_columns(pq.ParquetFile.read))
+    monkeypatch.setattr(pq, "read_table", track_columns(pq.read_table))
+    image_key = "observation.images.top"
+    image_stats = sample_dataset.meta.stats[image_key]
+    sample_dataset.meta.stats = {image_key: image_stats}
+    recompute_stats(sample_dataset)
+
+    assert requests == [
+        {"episode_index", "action", "observation.state"},
+        {"episode_index", "observation.state"},
+    ]
+    stats = load_stats(sample_dataset.root)
+    assert stats is not None
+    for key in ("action", "observation.state"):
+        values = np.stack(table[key].to_pylist())
+        if key == "action":
+            values = values[first_episode]
+        np.testing.assert_array_equal(stats[key]["count"], [len(values)])
+        for name in ("min", "max", "mean", "std"):
+            np.testing.assert_allclose(stats[key][name], getattr(np, name)(values, axis=0), atol=1e-6)
+    np.testing.assert_equal(stats[image_key], image_stats)
+
+
+@pytest.fixture
+def relative_stats_dataset(
+    tmp_path: Path, empty_lerobot_dataset_factory: LeRobotDatasetFactory
+) -> LeRobotDataset:
+    features = {
+        "action": {"dtype": "float32", "shape": (2,), "names": ["joint", "gripper"]},
+        "observation.state": {"dtype": "float32", "shape": (2,), "names": ["joint", "gripper"]},
+        "observation.images.top": {"dtype": "image", "shape": (16, 16, 3), "names": None},
+    }
+    dataset = empty_lerobot_dataset_factory(root=tmp_path / "data", features=features, use_videos=False)
+    for i in range(3):
+        dataset.add_frame(
+            {
+                "action": np.array([i + 1, i], dtype=np.float32),
+                "observation.state": np.array([i, 5], dtype=np.float32),
+                "observation.images.top": np.zeros((16, 16, 3), dtype=np.uint8),
+                "task": "pick",
+            }
+        )
+    dataset.save_episode()
+    dataset.finalize()
+    return dataset
+
+
+def test_recompute_relative_stats_does_not_decode_images(relative_stats_dataset: LeRobotDataset) -> None:
+    """The default transform only needs actions, states and episode indices for relative stats."""
+    dataset = relative_stats_dataset
+    image_key = "observation.images.top"
+    image_stats = dataset.meta.stats[image_key]
+    first_image = dataset[0][image_key]
+    with patch("datasets.Image.decode_example", side_effect=AssertionError("Unexpected image decode")):
+        recompute_stats(dataset, relative_action=True, chunk_size=2)
+
+    # Each chunk contains joint offsets [1, 2], while the gripper stays absolute.
+    np.testing.assert_allclose(dataset.meta.stats["action"]["mean"], [1.5, 1.0])
+    np.testing.assert_array_equal(dataset.meta.stats["action"]["count"], [4])
+    np.testing.assert_equal(dataset.meta.stats[image_key], image_stats)
+    torch.testing.assert_close(dataset[0][image_key], first_image)
+
+
+def test_recompute_relative_stats_preserves_custom_transform(relative_stats_dataset: LeRobotDataset) -> None:
+    """A user transform can depend on fields outside the three relative-action columns."""
+
+    def offset_action(batch: dict) -> dict:
+        for action, frame_index in zip(batch["action"], batch["frame_index"], strict=True):
+            action[0] += frame_index
+        return batch
+
+    dataset = relative_stats_dataset
+    dataset.hf_dataset.set_transform(offset_action)
+    recompute_stats(dataset, relative_action=True, chunk_size=2)
+
+    # The joint offsets are [1, 3] and [2, 4] after applying the frame-dependent transform.
+    np.testing.assert_allclose(dataset.meta.stats["action"]["mean"], [2.5, 1.0])
 
 
 def test_delete_episodes_preserves_stats(sample_dataset, tmp_path):

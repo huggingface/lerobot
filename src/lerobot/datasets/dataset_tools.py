@@ -62,6 +62,7 @@ from .dataset_reader import DatasetReader
 from .image_writer import write_image
 from .io_utils import (
     get_parquet_file_size_in_mb,
+    hf_transform_to_torch,
     load_episodes,
     write_info,
     write_stats,
@@ -1837,8 +1838,12 @@ def recompute_stats(
     if relative_action and ACTION in features and OBS_STATE in features:
         if relative_exclude_joints is None:
             relative_exclude_joints = ["gripper"]
+        hf_dataset = dataset.hf_dataset
+        # LeRobot's transform is column-wise. Other transforms may need fields such as frame_index.
+        if hf_dataset.format["format_kwargs"].get("transform") is hf_transform_to_torch:
+            hf_dataset = hf_dataset.select_columns([ACTION, OBS_STATE, "episode_index"])
         relative_action_stats = compute_relative_action_stats(
-            hf_dataset=dataset.hf_dataset,
+            hf_dataset=hf_dataset,
             features=features,
             chunk_size=chunk_size,
             exclude_joints=relative_exclude_joints,
@@ -1858,7 +1863,10 @@ def recompute_stats(
     numeric_keys = [k for k, v in features_to_compute.items() if v["dtype"] not in ["image", "video"]]
 
     for parquet_path in tqdm(parquet_files, desc="Computing stats from data files"):
-        df = pd.read_parquet(parquet_path)
+        with pq.ParquetFile(parquet_path) as parquet_file:
+            available = set(parquet_file.schema_arrow.names)
+            columns = [key for key in ("episode_index", *numeric_keys) if key in available]
+            df = parquet_file.read(columns=columns).to_pandas()
 
         for ep_idx in sorted(df["episode_index"].unique()):
             ep_df = df[df["episode_index"] == ep_idx]
