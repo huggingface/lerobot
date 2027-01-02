@@ -37,6 +37,7 @@ from lerobot.envs.utils import close_envs, prepare_canonical_observation
 from lerobot.optim.factory import make_optimizer_and_scheduler
 from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.act.modeling_act import ACTPolicy, ACTTemporalEnsembler
+from lerobot.policies.diffusion.configuration_diffusion import DiffusionConfig
 from lerobot.policies.factory import (
     get_policy_class,
     make_policy,
@@ -735,6 +736,15 @@ def test_act_inference_in_bfloat16():
     actions = policy.predict_action_chunk({k: v.to(torch.bfloat16) for k, v in batch.items()})
     assert actions.dtype == torch.bfloat16
     torch.testing.assert_close(actions.float(), expected, atol=0.1, rtol=0.1)
+
+
+def test_diffusion_drop_n_last_frames_follows_horizon():
+    """At most `n_action_steps - 1` actions of a training window may be copy-padded past the episode end."""
+    assert DiffusionConfig(horizon=64, n_obs_steps=2, n_action_steps=32).drop_n_last_frames == 31
+    assert DiffusionConfig(horizon=16, n_obs_steps=2, n_action_steps=8).drop_n_last_frames == 7
+    assert DiffusionConfig(drop_n_last_frames=3).drop_n_last_frames == 3
+    with pytest.raises(ValueError, match="n_action_steps"):
+        DiffusionConfig(horizon=16, n_obs_steps=2, n_action_steps=16)
 
 
 def test_act_temporal_ensembler():
