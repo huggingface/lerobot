@@ -75,6 +75,32 @@ lerobot-train \
   GPU allows it, as long as loading times remain short.
 </Tip>
 
+### Relative actions
+
+SmolVLA can be trained on relative actions: every action of a chunk becomes an offset from the robot state at the start of the chunk, and the policy's predictions are turned back into absolute actions before they are sent to the robot. See [Action Representations](./action_representations) for when this helps. First compute the relative action statistics of your dataset, then train with `--policy.use_relative_actions=true`:
+
+```bash
+lerobot-edit-dataset \
+  --repo_id ${HF_USER}/my_dataset \
+  --new_repo_id ${HF_USER}/my_dataset \
+  --operation.type recompute_stats \
+  --operation.overwrite true \
+  --operation.relative_action true \
+  --operation.chunk_size 50 \
+  --operation.relative_exclude_joints "['gripper']"
+
+lerobot-train \
+  --policy.type=smolvla \
+  --dataset.repo_id=${HF_USER}/my_dataset \
+  --policy.use_relative_actions=true \
+  --policy.relative_exclude_joints='["gripper"]' \
+  ...
+```
+
+Joints listed in `relative_exclude_joints` (by default the gripper) stay absolute. `--operation.chunk_size` should match `--policy.chunk_size` (50 by default).
+
+Fine-tuning a checkpoint with relative actions also needs the relative action steps in its saved processors (`policy_preprocessor.json` and `policy_postprocessor.json`). When a checkpoint was saved without them, `lerobot-train` stops with a `KeyError` that names `relative_actions_processor`.
+
 Fine-tuning is an art. For a complete overview of the options for finetuning, run
 
 ```bash
