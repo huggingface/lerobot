@@ -23,6 +23,7 @@ import shutil
 import tempfile
 import threading
 import warnings
+from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -222,7 +223,8 @@ def decode_video_frames_pyav(
     first_ts = min(timestamps)
     last_ts = max(timestamps)
 
-    loaded_frames: list[torch.Tensor] = []
+    sorted_ts = sorted(timestamps)
+    loaded_frames: dict[int, torch.Tensor] = {}
     loaded_ts: list[float] = []
 
     # Seek + decode. `container.seek(offset)` with no `stream` argument expects the offset in
@@ -245,18 +247,25 @@ def decode_video_frames_pyav(
             current_ts = float(frame.pts * stream.time_base)
             if log_loaded_timestamps:
                 logger.info(f"frame loaded at timestamp={current_ts:.4f}")
-            if is_depth:
-                arr = frame.to_ndarray(format="gray12le")  # (H, W) uint12
-                loaded_frames.append(torch.from_numpy(arr).unsqueeze(0).contiguous())
-            else:
-                arr = frame.to_ndarray(format="rgb24")  # (H, W, 3)
-                # Convert to CHW uint8 to match torchcodec's output layout.
-                loaded_frames.append(torch.from_numpy(arr).permute(2, 0, 1).contiguous())
+            index = len(loaded_ts)
             loaded_ts.append(current_ts)
+
+            # Keep all timestamps for nearest-frame selection and error reporting, but
+            # avoid converting preroll and gap frames that cannot satisfy any query.
+            pos = bisect_left(sorted_ts, current_ts)
+            if (pos > 0 and current_ts - sorted_ts[pos - 1] <= tolerance_s) or (
+                pos < len(sorted_ts) and sorted_ts[pos] - current_ts <= tolerance_s
+            ):
+                if is_depth:
+                    arr = frame.to_ndarray(format="gray12le")
+                    loaded_frames[index] = torch.from_numpy(arr).unsqueeze(0).contiguous()
+                else:
+                    arr = frame.to_ndarray(format="rgb24")
+                    loaded_frames[index] = torch.from_numpy(arr).permute(2, 0, 1).contiguous()
             if current_ts >= last_ts:
                 break
 
-    if not loaded_frames:
+    if not loaded_ts:
         raise FrameTimestampError(
             f"No frames could be decoded from {video_path} in the timestamp range [{first_ts}, {last_ts}]."
         )
@@ -283,7 +292,7 @@ def decode_video_frames_pyav(
         )
 
     # get closest frames to the query timestamps
-    closest_frames = torch.stack([loaded_frames[idx] for idx in argmin_])
+    closest_frames = torch.stack([loaded_frames[idx] for idx in argmin_.tolist()])
     closest_ts = loaded_ts_t[argmin_]
 
     if log_loaded_timestamps:
