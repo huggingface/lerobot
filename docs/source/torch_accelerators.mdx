@@ -31,6 +31,24 @@ does this and is the quickest way to a working environment; see
 [docker/README.md](https://github.com/huggingface/lerobot/blob/main/docker/README.md)
 for the run flags ROCm requires.
 
+### Intel GPUs (XPU)
+
+LeRobot supports training and evaluation on Intel client and datacenter GPUs (including Intel Arc, integrated Xe/Xe2/Xe3 architectures, and Flex/Max series GPUs) through PyTorch's native XPU backend.
+
+To select Intel hardware, pass `--policy.device=xpu` when running training or evaluation scripts.
+
+Installing LeRobot on top of an existing XPU PyTorch environment needs care: standard `pip install` commands on Linux resolve default PyTorch wheels from PyPI (which carry CUDA/CPU builds), replacing your XPU-enabled PyTorch stack and leaving your Intel GPU unusable. Pin those packages with `uv pip install --override` so the rest of the tree resolves normally.
+[`docker/Dockerfile.xpu`](https://github.com/huggingface/lerobot/blob/main/docker/Dockerfile.xpu)
+does this automatically and is the quickest path to a fully configured environment; see
+[docker/README.md](https://github.com/huggingface/lerobot/blob/main/docker/README.md)
+for the dynamic host group flags and environment parameters Intel GPU execution requires.
+
+For multi-GPU configurations, use the `ZE_AFFINITY_MASK` environment variable to restrict the visible devices:
+
+```bash
+ZE_AFFINITY_MASK=0 lerobot-train --policy.device=xpu ...
+```
+
 ### Verifying the installation
 
 After installation, accelerator availability can be verified by running
@@ -68,7 +86,7 @@ lerobot-train \
 
 `fp16` requires an accelerator: it is rejected on `--policy.device=cpu`, where accelerate builds no loss scaler and the run would silently fall back to full precision. `bf16` autocasts on CPU too, so it is not restricted.
 
-`bf16` requires hardware support (Ampere or newer on NVIDIA GPUs). On older accelerators such as V100 or T4, use `fp16`.
+`bf16` requires hardware support (Ampere or newer on NVIDIA GPUs; Intel XPUs natively support `bf16` mixed precision). On older accelerators such as V100 or T4, use `fp16`.
 
 ### fp16 and the loss scaler
 
