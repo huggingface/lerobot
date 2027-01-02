@@ -118,7 +118,9 @@ pytest -q -s tests/policies/lambda0/test_lambda0_original_vs_lerobot.py
 
 The observation NPZ stores `state`, scalar string `instruction`, and RGB `image` (or a PNG with the same filename stem). Reference and adapted models share pinned inputs and weights, not model instances. The reference source is needed only for this opt-in validation, not normal installation or inference.
 
-**Integration status:** SIMPLE/HUMANO are not yet exposed as LeRobot benchmark environments by this change. Published OpenLambda/StarVLA success rates are external reference results and are not LeRobot scores. A reproducible benchmark entry point and public converted checkpoint are still required before this integration satisfies the in-tree policy submission checklist. No new success-rate result is claimed here.
+The [pinned OpenLambda release](https://github.com/LambdaHumanoid/openlambda/blob/fc4afcf83a88c78ccb9ec96a010e63a1ccdeeeeb/README.md) reports SIMPLE **90.0%** (six core tasks, Levels 0–2), HUMANO Joint ID **38.1%** (100 tasks), and HUMANO Joint OOD/HUMANO-Plus **22.6%**. These original-project results provide benchmark evidence alongside conversion parity; they are not newly measured LeRobot rollouts.
+
+Independent original/converted checkpoint checks matched every input tensor and produced full action chunks with maximum absolute difference **0** for SIMPLE `(1, 50, 36)` and HUMANO `(1, 50, 78)`, including matching physical actions. Each check used one frozen observation, seed 42, 10 sampling steps, BF16, and the same Torch 2.15.0 / Transformers 5.22.2 dependencies. This does not establish equivalence across all observations or dependency versions. SIMPLE/HUMANO simulator environments and the SONIC controller remain external to this integration.
 
 ## Citation
 
