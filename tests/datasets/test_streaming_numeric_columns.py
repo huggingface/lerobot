@@ -8,6 +8,7 @@
 
 """Prepared numeric columns retain the existing formatter's values and ownership."""
 
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -70,7 +71,9 @@ def test_numeric_dtype_matches_existing_formatter(tmp_path: Path, dtype: str, ve
     reference = datasets.Dataset.from_dict({"episode_index": [0, 0], "value": values}, features=features)
     pq.write_table(reference.data.table, tmp_path / "data.parquet")
     stream = object.__new__(StreamingLeRobotDataset)
+    shape = (2,) if vector else (1,)
     stream.meta = SimpleNamespace(
+        features={"value": {"dtype": dtype, "shape": shape}},
         video_keys=[],
         get_data_file_path=lambda _: "data.parquet",
         episodes=datasets.Dataset.from_list([{"dataset_from_index": 0, "dataset_to_index": 2}]),
@@ -78,13 +81,13 @@ def test_numeric_dtype_matches_existing_formatter(tmp_path: Path, dtype: str, ve
     stream._hf_features = features
     stream.delta_indices = None
     data = stream._load_episode_dataset(EpisodeParquetReader(tmp_path, columns=tuple(features)), 0)
-    reference.set_transform(hf_transform_to_torch)
+    reference.set_transform(partial(hf_transform_to_torch, length_one_vectors=() if vector else ("value",)))
     assert "value" in data.numeric
     for index in range(2):
         expected = reference[index]["value"]
         actual = data.get_item(index)["value"]
         assert actual.dtype == expected.dtype
-        assert actual.shape == expected.shape
+        assert actual.shape == expected.shape == shape
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
@@ -111,6 +114,7 @@ def test_nonnumeric_and_nullable_columns_keep_feature_path(tmp_path: Path) -> No
     pq.write_table(reference.data.table, tmp_path / "data.parquet")
     stream = object.__new__(StreamingLeRobotDataset)
     stream.meta = SimpleNamespace(
+        features={},
         video_keys=[],
         get_data_file_path=lambda _: "data.parquet",
         episodes=datasets.Dataset.from_list([{"dataset_from_index": 0, "dataset_to_index": 2}]),

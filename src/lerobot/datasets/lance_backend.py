@@ -55,7 +55,7 @@ if TYPE_CHECKING or _lancedb_available:
 from .dataset_metadata import LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader
 from .depth_utils import dequantize_depth
-from .feature_utils import check_delta_timestamps, get_delta_indices
+from .feature_utils import check_delta_timestamps, get_delta_indices, length_one_vector_keys
 
 # Re-exported: storage.py resolves localize_root on this module; build_video_byte_index
 # and lance_mp_context are this format's public helpers (converters, DataLoader worker context).
@@ -421,6 +421,7 @@ class LanceDatasetReader(BaseDatasetReader):
             if key not in self.meta.video_keys and key not in self.meta.image_keys
         ]
         self._fetch_columns = [to_lance_column(key) for key in self._tabular_keys]
+        self._length_one_vectors = length_one_vector_keys(self.meta.features)
         self._feature_shapes = {
             key: tuple(self.meta.features[key].get("shape") or ()) for key in self._tabular_keys
         }
@@ -694,6 +695,8 @@ class LanceDatasetReader(BaseDatasetReader):
                 columns[key] = _unpack_numeric_column(
                     array, key=key, expected_shape=self._feature_shapes[key]
                 )
+                if key in self._length_one_vectors:
+                    columns[key] = columns[key].reshape(-1, 1)
         return columns
 
     def _decode_videos(

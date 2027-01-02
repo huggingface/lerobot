@@ -22,7 +22,7 @@ from collections.abc import Callable, Generator, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -42,7 +42,12 @@ from lerobot.utils.constants import HF_LEROBOT_HOME, LANGUAGE_COLUMNS, PAD_TIME
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
-from .feature_utils import check_delta_timestamps, get_delta_indices, get_hf_features_from_features
+from .feature_utils import (
+    check_delta_timestamps,
+    get_delta_indices,
+    get_hf_features_from_features,
+    length_one_vector_keys,
+)
 from .io_utils import hf_transform_to_torch
 from .storage import is_bucket_root
 from .streaming_sidecar import (
@@ -800,7 +805,8 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         # from_dict applies the declared HF feature encoders (images, nested language/JSON fields)
         # while retaining the episode-sized memory bound.
         dataset = datasets.Dataset.from_dict(table.to_pydict(), features=self._hf_features)
-        dataset.set_transform(hf_transform_to_torch)
+        length_one_vectors = length_one_vector_keys(self.meta.features)
+        dataset.set_transform(partial(hf_transform_to_torch, length_one_vectors=length_one_vectors))
         numeric: dict[str, np.ndarray] = {}
         for key, feature in self._hf_features.items():
             if key in LANGUAGE_COLUMNS:
@@ -827,6 +833,8 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 # from Python values, not the Arrow dtype), but one tensor per episode column
                 # instead of one per row. Nullable columns stay on the hf_transform_to_torch path.
                 numeric[key] = torch.tensor(values).numpy()
+                if key in length_one_vectors:
+                    numeric[key] = numeric[key].reshape(-1, 1)
             except (TypeError, ValueError, RuntimeError):
                 continue
         other_keys = [key for key in dataset.column_names if key not in numeric]

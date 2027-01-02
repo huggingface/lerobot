@@ -13,6 +13,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -264,7 +265,9 @@ def pil_to_chw_tensor(img: PILImage.Image) -> torch.Tensor:
     return transforms.ToTensor()(img)
 
 
-def hf_transform_to_torch(items_dict: dict[str, list[Any]]) -> dict[str, list[torch.Tensor | str]]:
+def hf_transform_to_torch(
+    items_dict: dict[str, list[Any]], length_one_vectors: Collection[str] = ()
+) -> dict[str, list[torch.Tensor | str]]:
     """Convert a batch from a Hugging Face dataset to torch tensors.
 
     This transform function converts items from Hugging Face dataset format (pyarrow)
@@ -276,6 +279,7 @@ def hf_transform_to_torch(items_dict: dict[str, list[Any]]) -> dict[str, list[to
     Args:
         items_dict (dict): A dictionary representing a batch of data from a
             Hugging Face dataset.
+        length_one_vectors (Collection[str]): Keys stored as scalars and returned with shape ``(1,)``.
 
     Returns:
         dict: The batch with items converted to torch tensors.
@@ -290,6 +294,8 @@ def hf_transform_to_torch(items_dict: dict[str, list[Any]]) -> dict[str, list[to
             pass
         else:
             items_dict[key] = [x if isinstance(x, str) else torch.tensor(x) for x in items_dict[key]]
+            if key in length_one_vectors:
+                items_dict[key] = [x.reshape(1) for x in items_dict[key]]
     return items_dict
 
 

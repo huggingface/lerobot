@@ -247,6 +247,7 @@ class Classifier(PreTrainedRewardModel):
         """Standard forward pass for training compatible with train.py."""
         # Extract images and labels
         images, labels = self.extract_images_and_labels(batch)
+        labels = labels.flatten()  # the dataset returns the reward with shape (1,)
 
         # Get predictions
         outputs = self.predict(images)

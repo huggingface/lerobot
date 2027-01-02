@@ -386,9 +386,9 @@ def test_to_lerobot_dataset(tmp_path):
             if feature == ACTION:
                 assert torch.equal(value, buffer.actions[i])
             elif feature == REWARD:
-                assert torch.equal(value, buffer.rewards[i])
+                assert torch.equal(value, buffer.rewards[i : i + 1])
             elif feature == DONE:
-                assert torch.equal(value, buffer.dones[i])
+                assert torch.equal(value, buffer.dones[i : i + 1])
             elif feature == OBS_IMAGE:
                 # Tensor -> numpy is not precise, so we have some diff there
                 # TODO: Check and fix it

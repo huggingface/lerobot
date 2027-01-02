@@ -18,6 +18,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import datasets
@@ -31,6 +32,7 @@ from .feature_utils import (
     check_delta_timestamps,
     get_delta_indices,
     get_hf_features_from_features,
+    length_one_vector_keys,
 )
 from .io_utils import (
     hf_transform_to_torch,
@@ -225,7 +227,9 @@ class DatasetReader(BaseDatasetReader):
         features = get_hf_features_from_features(self._meta.features)
         self._validate_language_columns_declared(features)
         hf_dataset = load_nested_dataset(self.root / "data", features=features, episodes=self.episodes)
-        hf_dataset.set_transform(hf_transform_to_torch)
+        hf_dataset.set_transform(
+            partial(hf_transform_to_torch, length_one_vectors=length_one_vector_keys(self._meta.features))
+        )
         return hf_dataset
 
     def _validate_language_columns_declared(self, features: datasets.Features) -> None:
