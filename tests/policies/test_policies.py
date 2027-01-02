@@ -540,6 +540,62 @@ def test_sharded_load_without_a_hook_streams_the_shards(dummy_dataset_metadata, 
     policy_cls.from_pretrained(save_dir, config=policy_cfg, strict=False)
 
 
+@pytest.mark.skipif("diffusion" not in AVAILABLE_POLICIES, reason="needs diffusers")
+@pytest.mark.parametrize(("saved", "loaded"), [(True, True), (True, False), (False, True)])
+def test_diffusion_loads_weights_saved_with_either_compile_model(
+    dummy_dataset_metadata, tmp_path, saved, loaded
+):
+    config = make_policy_config("diffusion", device=DEVICE, down_dims=(64, 128), compile_model=saved)
+    policy = make_policy(config, ds_meta=dummy_dataset_metadata)
+    # Older adapters and averaged weights of compiled runs have these names.
+    assert any("unet._orig_mod." in name for name in policy.state_dict()) == saved
+    policy.save_pretrained(tmp_path)
+
+    config.compile_model = loaded
+    loaded_policy = type(policy).from_pretrained(tmp_path, config=config, strict=True)
+
+    torch.testing.assert_close(list(loaded_policy.parameters()), list(policy.parameters()), rtol=0, atol=0)
+
+
+@pytest.mark.skipif("diffusion" not in AVAILABLE_POLICIES, reason="needs diffusers")
+def test_diffusion_strict_load_refuses_both_names_of_a_unet_weight(dummy_dataset_metadata):
+    config = make_policy_config("diffusion", device=DEVICE, down_dims=(64, 128))
+    policy = make_policy(config, ds_meta=dummy_dataset_metadata)
+    weights = policy.state_dict()
+    weights |= {name.replace("unet.", "unet._orig_mod."): weight for name, weight in weights.items()}
+
+    with pytest.raises(RuntimeError, match="_orig_mod"):
+        policy.load_state_dict(weights, strict=True)
+
+
+@pytest.mark.skipif("diffusion" not in AVAILABLE_POLICIES, reason="needs diffusers")
+@pytest.mark.parametrize("compiled", [True, False])
+@pytest.mark.parametrize(
+    "modules",
+    [{"target_modules": ["cond_encoder.1"]}, {"target_modules": ["out"], "modules_to_save": ["unet"]}],
+    ids=["layers of the U-Net", "whole U-Net"],
+)
+def test_diffusion_loads_an_adapter_of_a_unet_that_was_compiled_or_not(
+    dummy_dataset_metadata, tmp_path, compiled, modules
+):
+    peft = pytest.importorskip("peft")
+    config = make_policy_config("diffusion", device=DEVICE, down_dims=(64, 128), compile_model=compiled)
+    policy = make_policy(config, ds_meta=dummy_dataset_metadata)
+    trained = peft.get_peft_model(policy, peft.LoraConfig(init_lora_weights=False, **modules))
+    trained.save_pretrained(tmp_path)
+
+    config.compile_model = False
+    policy = make_policy(config, ds_meta=dummy_dataset_metadata)
+    if not compiled:
+        policy.diffusion.unet = torch.compile(policy.diffusion.unet)
+    loaded = peft.PeftModel.from_pretrained(policy, tmp_path, is_trainable=True)
+
+    weights = [
+        [weight for weight in model.parameters() if weight.requires_grad] for model in (loaded, trained)
+    ]
+    torch.testing.assert_close(*weights, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("multikey", [True, False])
 def test_multikey_construction(multikey: bool):
     """
