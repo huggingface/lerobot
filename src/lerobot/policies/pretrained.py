@@ -249,7 +249,8 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
             token=token,
             local_files_only=local_files_only,
         )
-        policy = cls._load_weight_files(instance, weight_files, device, strict)
+        # Read on the CPU: on a GPU, the whole file would sit beside the parameters it is copied into.
+        policy = cls._load_weight_files(instance, weight_files, "cpu", strict)
 
         policy.to(device)
         policy.eval()
@@ -330,6 +331,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
 
         The default streams one shard at a time. Custom loaders can inspect the whole
         checkpoint through its keys, shapes and tensors without creating a temporary file.
+        `from_pretrained` passes "cpu" as `map_location`, and moves the policy to its device afterwards.
         """
         device = resolve_safetensors_device(map_location)
         if len(checkpoint.files) == 1:
@@ -358,7 +360,10 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
 
     @classmethod
     def _load_as_safetensor(cls, model: T, model_file: str, map_location: str, strict: bool) -> T:
-        """Compatibility entry point for a single weights file."""
+        """Compatibility entry point for a single weights file.
+
+        `from_pretrained` passes "cpu" as `map_location`.
+        """
         return cls._load_checkpoint(model, SafetensorsCheckpoint([Path(model_file)]), map_location, strict)
 
     @abc.abstractmethod
