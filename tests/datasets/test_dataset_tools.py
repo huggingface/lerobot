@@ -399,6 +399,42 @@ def test_add_features_with_values(sample_dataset, tmp_path, values, feature_shap
     assert tuple(sample_item["new_feature"].shape) == expected_item_shape
 
 
+def test_add_features_with_values_beyond_999_chunks(tmp_path):
+    """Values stay aligned with their frames when chunk indices outgrow their 3-digit padding."""
+    root = tmp_path / "many_chunks"
+    features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+    dataset = LeRobotDataset.create(
+        DUMMY_REPO_ID, fps=DEFAULT_FPS, features=features, root=root, use_videos=False
+    )
+    # Write one episode per chunk.
+    dataset.meta.info.chunks_size = 1
+    dataset.meta.info.data_files_size_in_mb = 1e-9
+    for ep_idx in range(2):
+        for _ in range(3):
+            dataset.add_frame({"action": np.array([ep_idx], dtype=np.float32), "task": "task"})
+        dataset.save_episode()
+    dataset.finalize()
+
+    # Renumber chunks 0 and 1 to 999 and 1000 rather than writing a thousand of them.
+    for chunk_idx in range(2):
+        (root / f"data/chunk-{chunk_idx:03d}").rename(root / f"data/chunk-{999 + chunk_idx}")
+    for path in (root / "meta/episodes").glob("*/*.parquet"):
+        episodes = pd.read_parquet(path)
+        episodes["data/chunk_index"] += 999
+        episodes.to_parquet(path)
+
+    dataset = LeRobotDataset(DUMMY_REPO_ID, root=root)
+    values = np.arange(6, dtype=np.float32)
+    feature_info = {"dtype": "float32", "shape": (1,), "names": None}
+    new_dataset = add_features(
+        dataset, features={"value": (values, feature_info)}, output_dir=tmp_path / "with_feature"
+    )
+
+    for path in (new_dataset.root / "data").glob("*/*.parquet"):
+        df = pd.read_parquet(path)
+        assert df["value"].tolist() == df["index"].tolist()
+
+
 def test_add_features_with_callable(sample_dataset, tmp_path):
     """Test adding a feature with a callable."""
 

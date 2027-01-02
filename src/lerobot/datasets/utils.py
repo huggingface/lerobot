@@ -18,6 +18,7 @@ import dataclasses
 import importlib.resources
 import json
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -108,6 +109,19 @@ SCORES_DIR = "scores"
 
 CHUNK_FILE_PATTERN = "chunk-{chunk_index:03d}/file-{file_index:03d}"
 IMAGE_FILE_PATTERN = "frame-{frame_index:06d}.png"
+
+
+def chunk_file_sort_key(path: Path) -> list[str | int]:
+    """Sort key that orders `chunk-xxx/file-xxx` paths by their numeric indices instead of
+    lexicographic ordering.
+
+    Indices are zero-padded to a minimum of 3 digits so, once indices exceed 999,
+    lexicographic sorting places "chunk-1000" before "chunk-101". Numeric sorting
+    preserves the correct order regardless of digit count.
+    """
+    # Splitting on a captured group alternates text and digits, so odd positions are always numbers.
+    parts = re.split(r"(\d+)", f"{path.parent.name}/{path.name}")
+    return [int(part) if i % 2 else part for i, part in enumerate(parts)]
 
 
 def resolve_episode_indices(

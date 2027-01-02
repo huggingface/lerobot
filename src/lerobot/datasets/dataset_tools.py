@@ -77,6 +77,7 @@ from .utils import (
     DEPTH_FILE_PATTERN,
     IMAGE_FILE_PATTERN,
     VIDEO_DIR,
+    chunk_file_sort_key,
     update_chunk_file_indices,
 )
 from .video_utils import (
@@ -1158,7 +1159,8 @@ def _copy_data_with_feature_changes(
 ) -> None:
     """Copy data while adding or removing features."""
     data_dir = dataset.root / DATA_DIR
-    parquet_files = sorted(data_dir.glob("*/*.parquet"))
+    # Feature values are sliced by frame position, so files must be visited in chunk/file index order.
+    parquet_files = sorted(data_dir.glob("*/*.parquet"), key=chunk_file_sort_key)
 
     if not parquet_files:
         raise ValueError(f"No parquet files found in {data_dir}")
