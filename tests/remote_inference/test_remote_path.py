@@ -26,6 +26,7 @@ pytest.importorskip("zenoh")
 pytest.importorskip("datasets")
 pytest.importorskip("msgpack")
 
+from lerobot.inference import ChunkRuntime, ExecutionMode
 from lerobot.processor import transition_to_robot_action
 from lerobot.remote_inference.client import RemoteClient, RequestCancelled
 from lerobot.remote_inference.codec import encode_message
@@ -34,6 +35,7 @@ from lerobot.rollout.configs import RolloutConfig
 from lerobot.rollout.context import build_rollout_context
 from lerobot.rollout.strategies.core import send_next_action
 from lerobot.utils.action_interpolator import ActionInterpolator
+from tests.inference.execution_helpers import Clock
 from tests.inference.policy_helpers import (
     ConformingPolicy,
     observation,
@@ -44,6 +46,49 @@ from tests.remote_inference.helpers import admit
 from tests.remote_inference.network_helpers import runtime_for
 
 pytestmark = pytest.mark.dataset
+
+
+@pytest.mark.parametrize("merge", ["append", "aligned"])
+def test_plain_successor_after_long_turnaround_does_not_send_rtc_delay(remote_server, merge):
+    _, config = remote_server
+    client = RemoteClient.connect(replace(config, chunk_merge=merge))
+    clock = Clock()
+    caps = client.capabilities
+    runtime = ChunkRuntime(
+        mode=ExecutionMode.CHUNK,
+        action_interval=caps.action_interval,
+        refill_seconds=1,
+        max_observation_age_s=5,
+        action_timeout_s=2,
+        startup_timeout_s=3,
+        chunk_merge=merge,
+        clock=clock,
+    )
+    runtime.active = True
+    try:
+        admit(client)
+        source = runtime.anchor_observation(replace(observation(), capture_time=clock()))
+        first = runtime.begin(source)
+        assert first is not None
+        result = client.infer(first)
+        # Deterministic scheduling time, not a sleep or an inference benchmark.
+        # The observed turnaround exceeds the tiny checkpoint's prediction horizon.
+        clock.now += 1
+        assert runtime.accept(first, result, task_version=source.task_version)
+        assert runtime.pop() is not None
+
+        successor = runtime.begin(
+            runtime.anchor_observation(
+                replace(observation(), capture_time=clock(), observation_id="successor")
+            )
+        )
+        assert successor is not None
+        result = client.infer(successor)
+        assert successor.delay == 0
+        assert runtime.accept(successor, result, task_version=source.task_version)
+        assert runtime.failure is None
+    finally:
+        client.close()
 
 
 def test_direct_remote_actions_match_local_pipeline_after_queue_drains(remote_server):

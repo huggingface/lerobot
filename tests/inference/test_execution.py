@@ -16,6 +16,7 @@
 
 from dataclasses import replace
 
+import pytest
 import torch
 
 from lerobot.inference import (
@@ -23,9 +24,30 @@ from lerobot.inference import (
     ExecutionMode,
     HoldState,
 )
+from lerobot.inference.execution import estimate_delay
 from lerobot.policies.rtc.action_queue import ActionQueue
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from tests.inference.execution_helpers import chunk, observation, runtime
+
+
+@pytest.mark.parametrize("turnaround", [0.0, 0.01, 0.5, 30.0])
+@pytest.mark.parametrize("available", [0, 1, 4])
+def test_plain_chunks_do_not_condition_an_rtc_delay(turnaround, available):
+    assert estimate_delay(turnaround, 0.1, ExecutionMode.CHUNK, 2, available) == 0
+
+
+@pytest.mark.parametrize(
+    "mode,available,expected",
+    [
+        (ExecutionMode.RTC_GUIDED, 0, 0),
+        (ExecutionMode.RTC_GUIDED, 4, 5),
+        (ExecutionMode.RTC_TRAINED, 0, 0),
+        (ExecutionMode.RTC_TRAINED, 1, 1),
+        (ExecutionMode.RTC_TRAINED, 4, 2),
+    ],
+)
+def test_rtc_delay_estimation_is_unchanged(mode, available, expected):
+    assert estimate_delay(0.5, 0.1, mode, 2, available) == expected
 
 
 def test_atomic_queue_snapshot_copies_both_spaces_and_provenance():
