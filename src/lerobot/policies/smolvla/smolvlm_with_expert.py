@@ -85,6 +85,7 @@ class SmolVLMWithExpertModel(nn.Module):
         self_attn_every_n_layers: int = -1,
         expert_width_multiplier: float = 0.5,
         device: str = "auto",
+        dtype: torch.dtype | None = None,
     ):
         super().__init__()
         require_package("transformers", extra="smolvla")
@@ -140,6 +141,10 @@ class SmolVLMWithExpertModel(nn.Module):
                 )
         # Remove unused embed_tokens
         self.lm_expert.embed_tokens = None
+
+        # Cast after replacing the cross-attention projections so they match the rest of the expert.
+        if dtype is not None:
+            self.lm_expert.to(dtype=dtype)
 
         self.num_attention_heads = self.config.text_config.num_attention_heads
         self.num_key_value_heads = self.config.text_config.num_key_value_heads

@@ -67,6 +67,7 @@ lerobot-train \
   --trackio.enable=true
 ```
 
+- `--policy.dtype=float32` stores the action expert weights in FP32 so small optimizer updates are less likely to round away. This uses more memory and leaves the VLM unchanged. For BF16 mixed-precision training on supported hardware, also set `--accelerator.mixed_precision=bf16`. Omitting `--policy.dtype` preserves the existing initialization.
 - `--policy.repo_id` is the Hub repo the fine-tuned model is pushed to.
 - `--rename_map` maps the dataset's camera names to the `camera1`, `camera2` and `camera3` names that `smolvla_base` expects. Without it, training stops with a feature mismatch error. Map your own camera names the same way (see [Rename Map](./rename_map)).
 
