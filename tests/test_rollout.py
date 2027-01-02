@@ -317,6 +317,54 @@ def test_build_rollout_context_uses_resolved_device(
             robot.disconnect()
 
 
+def test_local_rollout_hands_the_loaded_policy_to_the_selected_runtime(monkeypatch):
+    import lerobot.rollout.context as rollout_context
+    from lerobot.policies import ACTConfig
+    from lerobot.processor import PolicyProcessorPipeline
+    from lerobot.rollout import RolloutConfig
+    from tests.mocks.mock_robot import MockRobot, MockRobotConfig
+
+    loaded, prepared, calls = torch.nn.Linear(3, 3), torch.nn.Linear(3, 3), []
+
+    class Runtime:
+        def prepare(self, policy, *, mode, sample_batch=None, **kwargs):
+            calls.append((policy, mode, kwargs))
+            return prepared
+
+    def config(**overrides):
+        policy = ACTConfig(
+            device="cpu",
+            pretrained_path=Path("unused-checkpoint"),
+            runtime="recording",
+            runtime_kwargs={"precision": "fp8"},
+        )
+        robot = MockRobotConfig(random_values=False, static_values=[0.0, 0.0, 0.0])
+        return RolloutConfig(robot=robot, policy=policy, device="cpu", tf32=None, **overrides)
+
+    entry_point = SimpleNamespace(value="tests:Runtime", load=lambda: Runtime)
+    monkeypatch.setattr("lerobot.policies.runtime.available_runtimes", lambda: {"recording": entry_point})
+    monkeypatch.setattr(rollout_context, "_load_pretrained_policy", lambda _: loaded)
+    monkeypatch.setattr(
+        rollout_context,
+        "make_pre_post_processors",
+        lambda **_: (PolicyProcessorPipeline([]), PolicyProcessorPipeline([])),
+    )
+    with pytest.raises(ValueError, match="use_torch_compile"):
+        rollout_context.build_rollout_context(config(use_torch_compile=True), threading.Event())
+    assert calls == []
+
+    cfg = config()
+    robot = MockRobot(cfg.robot)
+    monkeypatch.setattr(rollout_context, "make_robot_from_config", lambda _: robot)
+    try:
+        ctx = rollout_context.build_rollout_context(cfg, threading.Event())
+        assert calls == [(loaded, "inference", {"precision": "fp8"})]
+        assert ctx.policy.policy is prepared
+    finally:
+        if robot.is_connected:
+            robot.disconnect()
+
+
 @pytest.mark.parametrize("failure_stage", ["engine", "observation"])
 def test_local_setup_failure_releases_hardware_and_dataset(monkeypatch, tmp_path, failure_stage):
     import lerobot.rollout.context as rollout_context

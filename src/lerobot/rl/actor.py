@@ -266,6 +266,11 @@ def act_with_policy(
     ### Instantiate the policy in both the actor and learner processes
     ### To avoid sending a policy object through the port, we create a policy instance
     ### on both sides, the learner sends the updated parameters every n steps to update the actor's parameters
+    if getattr(cfg.policy, "runtime", None):
+        raise ValueError(
+            "The RL actor updates the policy's weights in place during training, which a policy runtime "
+            "is not told about; --policy.runtime is not supported here yet."
+        )
     policy = make_policy(
         cfg=cfg.policy,
         env_cfg=cfg.env,

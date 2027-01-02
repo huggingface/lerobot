@@ -453,6 +453,23 @@ def test_submit_rejects_reward_model_training(monkeypatch):
         submit_to_hf(cfg)
 
 
+def test_submit_rejects_a_policy_runtime(monkeypatch):
+    """A runtime is a package installed here; the job's image does not have it."""
+    monkeypatch.setattr("lerobot.jobs.hf.get_token", lambda: "tok")
+    monkeypatch.setattr(
+        "lerobot.jobs.hf.HfApi",
+        lambda token=None: SimpleNamespace(whoami=lambda token=None: {"name": "alice"}),
+    )
+    monkeypatch.setattr("lerobot.jobs.hf.run_job", lambda **_: pytest.fail("submitted"))
+
+    cfg = _minimal_cfg()
+    cfg.policy.runtime = "myruntime"
+    monkeypatch.setattr(cfg, "validate", lambda: None)
+
+    with pytest.raises(ValueError, match="not supported for remote jobs"):
+        submit_to_hf(cfg)
+
+
 @pytest.mark.timeout(15)
 def test_submit_returns_when_job_completes(monkeypatch):
     """Non-detach path must RETURN (not hang) once the job reaches a terminal stage."""

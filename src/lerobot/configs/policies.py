@@ -88,6 +88,12 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
     pretrained_revision: str | None = None
     # Caller consent for custom policy processors/tokenizers; never inherited from a checkpoint.
     trust_remote_code: bool = False
+    # An installed runtime that computes this policy instead of its own forward pass, selected by the
+    # name it registers under the `lerobot.runtimes` entry points (see `lerobot.policies.runtime`).
+    # A deployment choice: never saved with a checkpoint nor read from one.
+    runtime: str | None = None
+    # Options for that runtime, e.g. --policy.runtime_kwargs='{"precision": "bf16"}'.
+    runtime_kwargs: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.dtype is not None and not isinstance(self.dtype, torch.dtype):
@@ -177,6 +183,8 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
         # which `from_pretrained` needs to resolve the concrete subclass.
         config = draccus.encode(self, PreTrainedConfig)
         config.pop("trust_remote_code", None)  # Runtime consent; absent from older checkpoint schemas.
+        config.pop("runtime", None)  # Deployment choices, not properties of the model.
+        config.pop("runtime_kwargs", None)
         with open(save_directory / CONFIG_NAME, "w") as f:
             json.dump(config, f, indent=4)
 
@@ -227,6 +235,9 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
         # A checkpoint cannot grant itself permission to execute code. Only the caller
         # or explicit CLI/YAML overrides may opt in, including for a local cached copy.
         config["trust_remote_code"] = trust_remote_code
+        # Nor can it choose the engine that runs it; only the caller's overrides select a runtime.
+        config.pop("runtime", None)
+        config.pop("runtime_kwargs", None)
 
         # Resolve the concrete config subclass from the serialized "type" tag, then parse
         # the config (with CLI overrides) directly for that class. The "type" key is

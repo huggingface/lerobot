@@ -318,3 +318,27 @@ def test_wrap_uses_cleaned_config_for_draccus_parse():
 
     _config_path_args.clear()
     _config_yaml_overrides.clear()
+
+
+def test_runtime_kwargs_next_to_a_policy_path_reach_the_config_whole(tmp_path, monkeypatch):
+    """Its keys belong to the runtime, so they are not config fields to flatten."""
+    from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.policies.act.configuration_act import ACTConfig
+
+    monkeypatch.setattr(parser, "_config_path_args", {})
+    monkeypatch.setattr(parser, "_config_yaml_overrides", {})
+    ACTConfig()._save_pretrained(tmp_path)
+    options = {"precision": "fp8", "calibration": None, "verified": True, "nested": {"rows": [1, 2]}}
+    config = {"policy": {"path": str(tmp_path), "runtime": "flashrt", "runtime_kwargs": options}}
+    config_path = tmp_path / "eval.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+
+    extract_path_fields_from_config(str(config_path), ["policy"])
+    overrides = get_yaml_overrides("policy")
+    loaded = PreTrainedConfig.from_pretrained(tmp_path, cli_overrides=overrides)
+    assert (loaded.runtime, loaded.runtime_kwargs) == ("flashrt", options)
+
+    # The command line still wins over the file.
+    overrides.append('--runtime_kwargs={"precision": "bf16"}')
+    loaded = PreTrainedConfig.from_pretrained(tmp_path, cli_overrides=overrides)
+    assert loaded.runtime_kwargs == {"precision": "bf16"}

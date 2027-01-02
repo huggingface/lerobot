@@ -405,6 +405,12 @@ def submit_to_hf(cfg: TrainPipelineConfig) -> None:
             "Run reward-model training locally."
         )
 
+    if cfg.policy is not None and cfg.policy.runtime:
+        raise ValueError(
+            f"--policy.runtime={cfg.policy.runtime!r} selects a package installed here, which the job's image "
+            "does not have; it is not supported for remote jobs."
+        )
+
     secrets: dict[str, str] = {"HF_TOKEN": token}
     if cfg.trackio.enable and not cfg.trackio.push_to_hub:
         raise ValueError(

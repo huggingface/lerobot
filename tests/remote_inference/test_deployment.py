@@ -123,6 +123,36 @@ def test_requested_rtc_is_attached_without_a_saved_dataclass_field(deployment, m
     assert runner.policy.config.rtc_config is not requested.execution.rtc
 
 
+def test_the_selected_runtime_prepares_the_served_policy_before_warmup(deployment, monkeypatch):
+    events = []
+
+    class Runtime:
+        def prepare(self, policy, *, mode, sample_batch=None, **kwargs):
+            events.append(("prepare", type(policy), mode, sample_batch, kwargs))
+            original = policy.predict_action_chunk
+
+            def predict_action_chunk(*args, **kw):
+                events.append("predict")
+                return original(*args, **kw)
+
+            policy.predict_action_chunk = predict_action_chunk
+            return policy
+
+    entry_point = SimpleNamespace(value="tests:Runtime", load=lambda: Runtime)
+    monkeypatch.setattr("lerobot.policies.runtime.available_runtimes", lambda: {"recording": entry_point})
+    _, plain = serving.load_deployment(deployment)
+    assert events == []
+
+    def served(**options):
+        model = replace(deployment.model, runtime="recording", runtime_kwargs=options)
+        return serving.load_deployment(replace(deployment, model=model))[1]
+
+    identity = served(precision="fp8")
+    assert events == [("prepare", ACTPolicy, "inference", None, {"precision": "fp8"}), "predict"]
+    # The runtime and its options are part of what a client pins.
+    assert len({plain, identity, served(precision="bf16")}) == 3
+
+
 def test_requesting_rtc_does_not_invent_policy_capability(deployment):
     requested = replace(
         deployment,

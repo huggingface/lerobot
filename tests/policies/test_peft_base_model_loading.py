@@ -99,6 +99,7 @@ def test_make_policy_base_model_with_use_peft_loads_base_not_adapter(
     cfg.pretrained_path = "lerobot/lingbot_va_base"
     cfg.pretrained_revision = None
     cfg.use_peft = True
+    cfg.runtime = None
     cfg.input_features = {}
     cfg.output_features = {}
 

@@ -16,7 +16,7 @@
 
 import math
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from lerobot.inference import (
     DEFAULT_MAX_TEXT_INPUT_CHARS,
@@ -40,6 +40,10 @@ class ModelConfig:
     trust_remote_code: bool = False
     # TF32 in float32 matmuls and cuDNN convolutions on Ampere and newer GPUs.
     tf32: bool | None = True
+    # An installed runtime that computes the policy instead of its own forward pass, by its
+    # `lerobot.runtimes` entry point name, and its options (see `lerobot.policies.runtime`).
+    runtime: str | None = None
+    runtime_kwargs: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
