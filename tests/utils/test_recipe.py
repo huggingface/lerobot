@@ -5,18 +5,14 @@ from textwrap import dedent
 
 import pytest
 
-pytest.importorskip("datasets", reason="recipes require lerobot[dataset]")
-pytest.importorskip("av", reason="recipes require lerobot[dataset]")
-
-from lerobot.datasets.recipe import (  # noqa: E402
+from lerobot.utils import recipe as recipe_module
+from lerobot.utils.recipe import (
     MessageTurn,
     TrainingRecipe,
     load_recipe,
     render_message_turns,
     resolve_recipe_override,
 )
-
-pytestmark = pytest.mark.dataset
 
 
 def _minimal_message_turn(content: str = "${task}") -> MessageTurn:
@@ -277,3 +273,15 @@ def test_resolve_recipe_override_normalizes_inline_dict_and_loads_explicit_path(
     assert resolve_recipe_override(normalized, tmp_path / "stale.yaml") is normalized
     with pytest.raises(FileNotFoundError):
         resolve_recipe_override(None, tmp_path / "missing.yaml")
+
+
+@pytest.mark.dataset
+def test_the_module_that_plugins_for_0_7_import_exports_the_same_names():
+    pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
+    pytest.importorskip("av", reason="av is required (install lerobot[dataset])")
+    from lerobot.datasets import recipe as old_module
+
+    types = ("MessageRole", "MessageStream", "MessageTurn", "RecipeRoute", "TrainingRecipe")
+    functions = ("load_recipe", "render_message_turns", "resolve_recipe_override")
+    for name in ("DEFAULT_BINDINGS", "PLACEHOLDER_RE", *types, *functions):
+        assert getattr(old_module, name) is getattr(recipe_module, name)

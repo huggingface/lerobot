@@ -61,14 +61,9 @@ def _stats(mean):
 
 
 @pytest.fixture
-def dataset_dependencies():
-    pytest.importorskip("datasets", reason="recipes require lerobot[dataset]")
-    pytest.importorskip("av", reason="recipes require lerobot[dataset]")
-
-
-@pytest.fixture
-def training_dependencies(dataset_dependencies, restore_torch_backend_flags):
-    pytest.importorskip("accelerate", reason="training setup requires lerobot[training]")
+def training_dependencies(restore_torch_backend_flags):
+    for package in ("datasets", "av", "accelerate"):
+        pytest.importorskip(package, reason="training setup requires lerobot[training]")
 
 
 def _run_training_until_processors(monkeypatch, cfg, stats, *, main_process=False):
@@ -168,11 +163,10 @@ def test_training_entrypoint_only_rebuilds_for_language_finetuning(
     torch.testing.assert_close(post(torch.tensor([[1.0]])), torch.tensor([[12.0 if resume else 22.0]]))
 
 
-@pytest.mark.dataset
 @pytest.mark.parametrize("for_training", [False, True])
-def test_checkpoint_renderer_uses_saved_recipe_and_stats(tmp_path, for_training, dataset_dependencies):
-    from lerobot.datasets.recipe import MessageTurn, TrainingRecipe
+def test_checkpoint_renderer_uses_saved_recipe_and_stats(tmp_path, for_training):
     from lerobot.processor import RenderRuntimeMessagesStep, RenderTrainingMessagesStep
+    from lerobot.utils.recipe import MessageTurn, TrainingRecipe
 
     recipe = TrainingRecipe(
         messages=[
@@ -315,10 +309,8 @@ def test_policy_consent_reaches_both_loaded_processors(monkeypatch, consent, ove
 
 
 @pytest.mark.parametrize("consent,override", [(False, None), (True, None), (False, True), (True, False)])
-@pytest.mark.parametrize("policy_type", ["pi0_fast", pytest.param("fineart_vla", marks=pytest.mark.dataset)])
+@pytest.mark.parametrize("policy_type", ["pi0_fast", "fineart_vla"])
 def test_fresh_fast_processors_receive_consent(monkeypatch, consent, override, policy_type):
-    if policy_type == "fineart_vla":
-        pytest.importorskip("datasets")
     from lerobot.processor import tokenizer_processor
 
     monkeypatch.setattr(tokenizer_processor, "_transformers_available", True)

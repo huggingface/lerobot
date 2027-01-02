@@ -16,6 +16,7 @@
 
 """Test script to verify Wall-X policy integration with LeRobot"""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -378,7 +379,9 @@ def test_policy_answers_a_rendered_vqa_question():
     assert policy.supports_text_generation()
 
 
-def test_wall_x_runtime_query_is_rendered_by_the_default_input_pipeline():
+def test_wall_x_runtime_query_is_rendered_by_the_default_input_pipeline(monkeypatch):
+    monkeypatch.setitem(sys.modules, "lerobot.datasets", None)  # not in the policy's own extra
+    monkeypatch.setitem(sys.modules, "lerobot.datasets.recipe", None)
     config = WallXConfig(device="cpu")
     config.input_features = {
         "observation.state": PolicyFeature(type=FeatureType.STATE, shape=(7,)),

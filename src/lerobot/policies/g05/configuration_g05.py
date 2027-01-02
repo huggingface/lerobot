@@ -14,6 +14,7 @@ import torch
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.optim import AdamWConfig, ConstantWithWarmupSchedulerConfig, LRSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.recipe import resolve_recipe_override
 
 
 def _bbox_binding(camera: str) -> str:
@@ -34,9 +35,6 @@ def _g05_default_recipe(bbox_camera: str = "observation.images.exterior") -> dic
     active subtask as the task, straight to actions, which is what the policy sees once a
     subtask is steered in (``/subtask``, ``/autosteer``). ``base`` is ``BaseSamplesBuilder``:
     the task straight to actions, the System 1 prompt.
-
-    Serialized like EO-1's default recipe so policy config discovery stays
-    independent of the dataset extras that `lerobot.datasets.recipe` needs.
     """
     return {
         "blend": {
@@ -353,9 +351,6 @@ class G05Config(PreTrainedConfig):
         if self.recipe_path is not None:
             # The file is read once and stored inline, and the path is dropped, so a saved
             # checkpoint keeps the recipe it was trained with even if the file changes later.
-            # Import only here: the datasets package requires optional extras.
-            from lerobot.datasets import resolve_recipe_override
-
             resolved = resolve_recipe_override(self.recipe, self.recipe_path)
             self.recipe = asdict(resolved) if resolved is not None else None
             self.recipe_path = None

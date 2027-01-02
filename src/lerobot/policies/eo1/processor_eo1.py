@@ -39,6 +39,7 @@ from lerobot.utils.constants import OBS_STATE
 from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _transformers_available, require_package
 from lerobot.utils.language import normalize_semantic_messages
+from lerobot.utils.recipe import TrainingRecipe
 from lerobot.utils.transition import move_state_dict_to_device
 
 from .configuration_eo1 import EO1_DEFAULT_SYSTEM_MESSAGE, EO1Config
@@ -393,8 +394,6 @@ def make_eo1_pre_post_processors(
 
     recipe = None
     if config.recipe is not None:
-        from lerobot.datasets import TrainingRecipe  # recipes need the dataset extras
-
         recipe = TrainingRecipe.from_dict(config.recipe)
 
     input_steps: list[ProcessorStep] = [

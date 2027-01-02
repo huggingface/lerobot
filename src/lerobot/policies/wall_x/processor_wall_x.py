@@ -38,6 +38,7 @@ from lerobot.utils.constants import ACTION, MESSAGES_RENDERED, OBS_STATE
 from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _transformers_available, require_package
 from lerobot.utils.language import normalize_semantic_messages, semantic_message_content_text
+from lerobot.utils.recipe import TrainingRecipe
 
 from .configuration_wall_x import WallXConfig
 from .constant import (
@@ -97,8 +98,6 @@ def make_wall_x_pre_post_processors(
 
     recipe = None
     if config.recipe is not None:
-        from lerobot.datasets import TrainingRecipe  # recipes need the dataset extras
-
         recipe = TrainingRecipe.from_dict(config.recipe)
 
     input_steps = [

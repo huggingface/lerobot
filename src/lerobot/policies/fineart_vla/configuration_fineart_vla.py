@@ -19,12 +19,12 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from lerobot.configs import PreTrainedConfig
+from lerobot.utils.recipe import resolve_recipe_override
 
 from ..pi05.configuration_pi05 import PI05Config
 
 
 def _fineart_vla_default_recipe() -> dict:
-    """Embed the subtask contract without importing optional dataset dependencies."""
     return {
         "blend": {
             "high_level_subtask": {
@@ -168,8 +168,6 @@ class FineARTVLAConfig(PI05Config):
         if not math.isfinite(self.conditioning_lr_scale) or self.conditioning_lr_scale < 0:
             raise ValueError("conditioning_lr_scale must be finite and nonnegative")
         if self.recipe_path is not None:
-            from lerobot.datasets import resolve_recipe_override
-
             path = self.recipe_path
             if path is not None and not Path(path).exists():
                 packaged = Path(__file__).parents[2] / "configs" / path

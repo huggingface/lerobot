@@ -27,6 +27,7 @@ from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.feature_utils import dataset_to_policy_features
 from lerobot.utils.import_utils import _transformers_available, require_package
+from lerobot.utils.recipe import resolve_recipe_override
 
 if TYPE_CHECKING or _transformers_available:
     from transformers import Qwen2_5_VLConfig
@@ -124,8 +125,6 @@ class WallOSS05Config(PreTrainedConfig):
         cameras_by_slot = {slot: key for key, slot in self.camera_key_mapping.items()}
         self.camera_key_mapping = {key: slot for slot, key in cameras_by_slot.items()}
         if self.recipe_path is not None:
-            from lerobot.datasets import resolve_recipe_override
-
             recipe = resolve_recipe_override(self.recipe, self.recipe_path)
             self.recipe = asdict(recipe) if recipe is not None else None
         if self.max_action_dim != 26 or self.max_state_dim != 26:
