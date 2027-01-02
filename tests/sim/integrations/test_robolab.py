@@ -171,3 +171,62 @@ def test_robolab_tasks_run_as_lerobot_vector_envs(robolab):
         assert world.resets == 4 and not world._frozen_envs.any()
     finally:
         env.close()
+
+
+def test_robolab_cleans_up_output_dir_on_init_or_close_failure(robolab, monkeypatch):
+    from pathlib import Path
+
+    import robolab.constants as constants
+    import robolab.core.environments.runtime as runtime
+
+    from lerobot.sim.integrations import robolab as robolab_mod
+
+    output_dirs: list[Path] = []
+    monkeypatch.setattr(constants, "set_output_dir", lambda path: output_dirs.append(Path(path)))
+
+    # 1. Init failure removes created temp output directory.
+    def fail_create_env(env_cfg, instruction_type):
+        raise RuntimeError("sim init boom")
+
+    monkeypatch.setattr(runtime, "create_env", fail_create_env)
+    with pytest.raises(RuntimeError, match="sim init boom"):
+        robolab_mod.RoboLabVectorEnv("BananaInBowlTask", num_envs=1)
+    assert len(output_dirs) == 1
+    assert not output_dirs[0].exists()
+    assert not robolab
+
+    # 2. Close failure still removes output directory and makes close() idempotent.
+    closed_count = 0
+
+    class FailingCloseWorld(FakeWorld):
+        def close(self):
+            nonlocal closed_count
+            closed_count += 1
+            raise RuntimeError("close boom")
+
+    def create_failing_close(env_cfg, instruction_type):
+        world = FailingCloseWorld(env_cfg.num_envs)
+        robolab.append(world)
+        return world, SimpleNamespace(instruction={instruction_type: "Put the banana in the bowl"})
+
+    monkeypatch.setattr(runtime, "create_env", create_failing_close)
+    env = robolab_mod.RoboLabVectorEnv("BananaInBowlTask", num_envs=1)
+    output_dir = Path(env._output_dir)
+    assert output_dir.exists()
+
+    with pytest.raises(RuntimeError, match="close boom"):
+        env.close()
+    assert not output_dir.exists()
+    assert closed_count == 1
+
+    # Second close is a no-op.
+    env.close()
+    assert closed_count == 1
+
+
+def test_robolab_vector_env_fns_rejects_invalid_n_envs(robolab):
+    from lerobot.sim.integrations.robolab import vector_env_fns
+
+    for bad in (0, -2, True, False):
+        with pytest.raises(ValueError, match="n_envs"):
+            vector_env_fns("BananaInBowlTask", n_envs=bad)  # type: ignore[arg-type]
