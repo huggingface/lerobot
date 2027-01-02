@@ -120,8 +120,9 @@ class CosineAnnealingWithWarmupSchedulerConfig(LRSchedulerConfig):
         def lr_lambda(current_step: int) -> float:
             if current_step < self.num_warmup_steps:
                 return current_step / max(1, self.num_warmup_steps)
-            progress = (current_step - self.num_warmup_steps) / max(
-                1, num_training_steps - self.num_warmup_steps
+            progress = min(
+                1.0,
+                (current_step - self.num_warmup_steps) / max(1, num_training_steps - self.num_warmup_steps),
             )
             return max(0.0, 0.5 * (1.0 + math.cos(math.pi * progress)))
 
@@ -296,11 +297,19 @@ class WarmupStableDecaySchedulerConfig(LRSchedulerConfig):
                 raise ValueError(
                     f"{name} must be 'linear', 'cosine' or '1-sqrt', got {getattr(self, name)!r}."
                 )
+        if self.num_warmup_steps < 0:
+            raise ValueError(f"num_warmup_steps must be >= 0, got {self.num_warmup_steps}.")
+        if self.num_decay_steps < 0:
+            raise ValueError(f"num_decay_steps must be >= 0, got {self.num_decay_steps}.")
+        if self.num_stable_steps is not None and self.num_stable_steps < 0:
+            raise ValueError(f"num_stable_steps must be >= 0, got {self.num_stable_steps}.")
+        if not 0.0 <= self.min_lr_ratio <= 1.0:
+            raise ValueError(f"min_lr_ratio must be in [0, 1], got {self.min_lr_ratio}.")
 
     def build(self, optimizer: Optimizer, num_training_steps: int) -> LambdaLR:
         num_stable_steps = self.num_stable_steps
         if num_stable_steps is None:
-            num_stable_steps = num_training_steps - self.num_warmup_steps - self.num_decay_steps
+            num_stable_steps = max(0, num_training_steps - self.num_warmup_steps - self.num_decay_steps)
         decay_start = self.num_warmup_steps + num_stable_steps
 
         def lr_lambda(current_step: int) -> float:
