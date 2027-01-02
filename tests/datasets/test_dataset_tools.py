@@ -17,7 +17,10 @@
 
 import json
 import shutil
+import subprocess
+import sys
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -30,6 +33,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from lerobot.configs import DepthEncoderConfig, RGBEncoderConfig
+from lerobot.datasets import storage
 from lerobot.datasets.dataset_tools import (
     _drop_stale_episode_feature_columns,
     _fractions_to_episode_indices,
@@ -40,6 +44,7 @@ from lerobot.datasets.dataset_tools import (
     merge_datasets,
     modify_features,
     modify_tasks,
+    recompute_stats,
     reencode_dataset,
     remove_feature,
     split_dataset,
@@ -1892,3 +1897,56 @@ def test_remove_camera_then_split_dataset(sample_dataset, tmp_path):
             assert not any(column.startswith(f"stats/{camera}/") for column in pq.read_schema(path).names)
     assert camera in sample_dataset.meta.features
     assert camera in sample_dataset.meta.stats
+
+
+def test_recompute_stats_delegates_non_default_storage_format_lazily(monkeypatch):
+    """recompute_stats routes non-default storage formats through storage.py without importing lancedb."""
+    # 1. Importing dataset_tools must stay free of lancedb.
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, lerobot.datasets.dataset_tools; assert 'lancedb' not in sys.modules",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # 2. Custom storage format delegates via storage.recompute_storage_stats.
+    called_with: dict = {}
+    fake_module = ModuleType("fake_storage_backend")
+
+    def fake_recompute(dataset, **kwargs):
+        called_with["dataset"] = dataset
+        called_with["kwargs"] = kwargs
+        return dataset
+
+    fake_module.recompute_stats = fake_recompute  # type: ignore[attr-defined]
+    fake_ds = SimpleNamespace(meta=SimpleNamespace(storage_format="custom_fmt"))
+    monkeypatch.setattr(storage, "_reader_module", lambda fmt: fake_module)
+
+    result = recompute_stats(
+        fake_ds,
+        skip_image_video=False,
+        relative_action=True,
+        relative_exclude_joints=["gripper"],
+        chunk_size=10,
+        num_workers=2,
+    )
+    assert result is fake_ds
+    assert called_with["dataset"] is fake_ds
+    assert called_with["kwargs"] == {
+        "skip_image_video": False,
+        "relative_action": True,
+        "relative_exclude_joints": ["gripper"],
+        "chunk_size": 10,
+        "num_workers": 2,
+    }
+
+    # 3. Backend without a recompute_stats hook fails with NotImplementedError.
+    no_hook_module = ModuleType("no_hook_backend")
+    monkeypatch.setattr(storage, "_reader_module", lambda fmt: no_hook_module)
+    with pytest.raises(NotImplementedError, match="custom_fmt"):
+        recompute_stats(fake_ds)

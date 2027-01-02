@@ -34,6 +34,7 @@ from lerobot.streaming import (
 if TYPE_CHECKING:
     from .dataset_metadata import LeRobotDatasetMetadata
     from .dataset_reader import BaseDatasetReader
+    from .lerobot_dataset import LeRobotDataset
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +193,31 @@ def make_dataset_reader(storage_format: str, **kwargs) -> BaseDatasetReader:
 
         return DatasetReader(**kwargs)
     return _reader_module(storage_format).DATASET_READER(**kwargs)
+
+
+def recompute_storage_stats(
+    dataset: LeRobotDataset,
+    *,
+    skip_image_video: bool = True,
+    relative_action: bool = False,
+    relative_exclude_joints: list[str] | None = None,
+    chunk_size: int = 50,
+    num_workers: int = 0,
+) -> LeRobotDataset:
+    """Delegate ``recompute_stats`` to a non-default storage backend module."""
+    storage_format = dataset.meta.storage_format
+    module = _reader_module(storage_format)
+    handler = getattr(module, "recompute_stats", None)
+    if handler is None:
+        raise NotImplementedError(f"recompute_stats is not supported for storage_format={storage_format!r}.")
+    return handler(
+        dataset,
+        skip_image_video=skip_image_video,
+        relative_action=relative_action,
+        relative_exclude_joints=relative_exclude_joints,
+        chunk_size=chunk_size,
+        num_workers=num_workers,
+    )
 
 
 def localize_remote_root(

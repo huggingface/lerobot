@@ -266,6 +266,7 @@ from lerobot.datasets import (
     remove_feature,
     split_dataset,
 )
+from lerobot.streaming import LocationKind, StorageLocation
 from lerobot.utils.constants import HF_LEROBOT_HOME
 from lerobot.utils.utils import init_logging
 
@@ -698,39 +699,72 @@ def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
         raise ValueError("Operation config must be RecomputeStatsConfig")
 
     repo_id = _require_repo_id(cfg)
-    # Determine whether this is an in-place operation
-    output_repo_id, input_root, output_root = _resolve_io_paths(
-        repo_id,
-        cfg.new_repo_id,
-        cfg.root,
-        cfg.new_root,
-        default_new_repo_id=f"{repo_id}_recomputed_stats",
-    )
-    in_place = _is_in_place(input_root, output_root)
-
-    if in_place and not cfg.operation.overwrite:
-        raise ValueError(
-            f"recompute_stats would overwrite the dataset in-place at {input_root}. "
-            "Pass --operation.overwrite true to allow in-place modification, "
-            "or use --new_repo_id / --new_root to write to a different location. "
-            f"Default output repo_id when neither is set: '{cfg.repo_id}_recomputed_stats'."
-        )
-
-    if in_place:
+    if cfg.root is not None and (location := StorageLocation.parse(cfg.root)).is_remote:
+        if location.kind in (LocationKind.HF_DATASET, LocationKind.HF_OTHER):
+            raise ValueError(
+                f"Cannot recompute stats in-place for read-only Hub dataset {cfg.root!r}. "
+                "Copy the dataset to a writable local directory or object-store location first."
+            )
+        if cfg.new_root is not None and cfg.new_root.rstrip("/") != cfg.root.rstrip("/"):
+            raise ValueError(
+                f"recompute_stats cannot copy a remote dataset from {cfg.root!r} to {cfg.new_root!r}. "
+                "Omit --new_root (or pass the same URI) with --operation.overwrite true to update "
+                "stats in-place on a writable remote object-store dataset."
+            )
+        if cfg.new_repo_id is not None and cfg.new_repo_id != repo_id:
+            raise ValueError(
+                f"recompute_stats cannot copy a remote dataset from {cfg.root!r} to a new repo_id "
+                f"{cfg.new_repo_id!r}. Omit --new_repo_id (or pass the same repo_id) with "
+                "--operation.overwrite true to update stats in-place."
+            )
+        if not cfg.operation.overwrite:
+            raise ValueError(
+                f"recompute_stats on remote root {cfg.root!r} modifies metadata in-place. "
+                "Pass --operation.overwrite true to allow in-place modification on a writable "
+                "remote object-store dataset."
+            )
         logging.warning(
-            f"Overwriting dataset stats in-place at {input_root}. The original stats will be lost."
+            f"Overwriting dataset stats in-place at remote root {cfg.root!r}. The original stats will be replaced."
         )
-        dataset = LeRobotDataset(repo_id, root=input_root)
+        dataset = LeRobotDataset(repo_id, root=cfg.root)
     else:
-        logging.info(f"Copying dataset from {input_root} to {output_root}")
-        if output_root.exists():
-            backup_path = output_root.with_name(output_root.name + "_old")
-            logging.warning(f"Output directory {output_root} already exists. Moving to {backup_path}")
-            if backup_path.exists():
-                shutil.rmtree(backup_path)
-            shutil.move(output_root, backup_path)
-        shutil.copytree(input_root, output_root)
-        dataset = LeRobotDataset(output_repo_id, root=output_root)
+        if cfg.new_root is not None and StorageLocation.parse(cfg.new_root).is_remote:
+            raise ValueError(
+                f"recompute_stats cannot copy a local dataset to remote --new_root {cfg.new_root!r}."
+            )
+        # Determine whether this is an in-place operation
+        output_repo_id, input_root, output_root = _resolve_io_paths(
+            repo_id,
+            cfg.new_repo_id,
+            cfg.root,
+            cfg.new_root,
+            default_new_repo_id=f"{repo_id}_recomputed_stats",
+        )
+        in_place = _is_in_place(input_root, output_root)
+
+        if in_place and not cfg.operation.overwrite:
+            raise ValueError(
+                f"recompute_stats would overwrite the dataset in-place at {input_root}. "
+                "Pass --operation.overwrite true to allow in-place modification, "
+                "or use --new_repo_id / --new_root to write to a different location. "
+                f"Default output repo_id when neither is set: '{cfg.repo_id}_recomputed_stats'."
+            )
+
+        if in_place:
+            logging.warning(
+                f"Overwriting dataset stats in-place at {input_root}. The original stats will be lost."
+            )
+            dataset = LeRobotDataset(repo_id, root=input_root)
+        else:
+            logging.info(f"Copying dataset from {input_root} to {output_root}")
+            if output_root.exists():
+                backup_path = output_root.with_name(output_root.name + "_old")
+                logging.warning(f"Output directory {output_root} already exists. Moving to {backup_path}")
+                if backup_path.exists():
+                    shutil.rmtree(backup_path)
+                shutil.move(output_root, backup_path)
+            shutil.copytree(input_root, output_root)
+            dataset = LeRobotDataset(output_repo_id, root=output_root)
 
     logging.info(f"Recomputing stats for {cfg.repo_id}")
     if cfg.operation.relative_action:
@@ -748,7 +782,7 @@ def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
         num_workers=cfg.operation.num_workers,
     )
 
-    logging.info(f"Stats written to {dataset.root}")
+    logging.info(f"Stats written to {dataset._storage_root or dataset.root}")
 
     if cfg.push_to_hub:
         logging.info(f"Pushing to hub as {dataset.repo_id}...")
