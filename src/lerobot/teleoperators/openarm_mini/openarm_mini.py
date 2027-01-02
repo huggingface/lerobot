@@ -25,7 +25,8 @@ from lerobot.motors import (
     MotorNormMode,
     SerialMotorsBus,
 )
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.decorators import check_if_not_connected
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..teleoperator import Teleoperator
 from .config_openarm_mini import OpenArmMiniConfig
@@ -44,7 +45,7 @@ JOINT_REMAP = {"joint_6": "joint_7", "joint_7": "joint_6"}
 GRIPPER_TELEOP_TO_DEGREES = -0.65
 
 
-class OpenArmMini(Teleoperator):
+class OpenArmMini(Teleoperator, ConfiguredDevice):
     """OpenArm Mini single-arm teleoperator (Feetech STS3215, 7DOF + gripper).
 
     For the bimanual setup, see :class:`BiOpenArmMini` which composes two of these.
@@ -89,18 +90,17 @@ class OpenArmMini(Teleoperator):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus.is_connected
+        return self._configured and self.bus.is_connected
 
-    @check_if_already_connected
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
         logger.info(f"Connecting arm on {self.config.port}...")
-        self.bus.connect()
-
+        if not self.bus.is_connected:
+            self.bus.connect()
         if calibrate:
             self.calibrate()
 
         self.configure()
-        logger.info(f"{self} connected.")
 
     @property
     def is_calibrated(self) -> bool:
@@ -247,7 +247,6 @@ class OpenArmMini(Teleoperator):
     def send_feedback(self, feedback: dict[str, float]) -> None:
         self.write_goal_positions(feedback)
 
-    @check_if_not_connected
     def disconnect(self) -> None:
-        self.bus.disconnect()
-        logger.info(f"{self} disconnected.")
+        with Cleanup(self) as cleanup:
+            cleanup.disconnect("the motor bus", self.bus)

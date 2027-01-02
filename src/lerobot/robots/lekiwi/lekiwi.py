@@ -29,7 +29,8 @@ from lerobot.motors import (
     MotorNormMode,
     SerialMotorsBus,
 )
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.decorators import check_if_not_connected
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
@@ -38,7 +39,7 @@ from .config_lekiwi import LeKiwiConfig
 logger = logging.getLogger(__name__)
 
 
-class LeKiwi(Robot):
+class LeKiwi(Robot, ConfiguredDevice):
     """
     The robot includes a three omniwheel mobile base and a remote follower arm.
     The leader arm is connected locally (on the laptop) and its joint positions are recorded and then
@@ -114,11 +115,16 @@ class LeKiwi(Robot):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus.is_connected and all(cam.is_connected for cam in self.cameras.values())
+        return (
+            self._configured
+            and self.bus.is_connected
+            and all(cam.is_connected for cam in self.cameras.values())
+        )
 
-    @check_if_already_connected
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
-        self.bus.connect()
+        if not self.bus.is_connected:
+            self.bus.connect()
         if not self.is_calibrated and calibrate:
             logger.info(
                 "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
@@ -126,10 +132,10 @@ class LeKiwi(Robot):
             self.calibrate()
 
         for cam in self.cameras.values():
-            cam.connect()
+            if not cam.is_connected:
+                cam.connect()
 
         self.configure()
-        logger.info(f"{self} connected.")
 
     @property
     def is_calibrated(self) -> bool:
@@ -175,6 +181,8 @@ class LeKiwi(Robot):
 
         self.bus.set_operating_mode("velocity", self.base_motors)
 
+        # A previous shutdown may have lost the stop command.
+        self.stop_base()
         self.bus.enable_torque()
 
     def setup_motors(self) -> None:
@@ -388,11 +396,11 @@ class LeKiwi(Robot):
         self.bus.sync_write("Goal_Velocity", dict.fromkeys(self.base_motors, 0), num_retry=5)
         logger.info("Base motors stopped")
 
-    @check_if_not_connected
-    def disconnect(self):
-        self.stop_base()
-        self.bus.disconnect(self.config.disable_torque_on_disconnect)
-        for cam in self.cameras.values():
-            cam.disconnect()
-
-        logger.info(f"{self} disconnected.")
+    def disconnect(self) -> None:
+        with Cleanup(self) as cleanup:
+            with cleanup.step("the mobile base"):
+                if self.bus.is_connected:
+                    self.stop_base()
+            cleanup.disconnect("the motor bus", self.bus, self.config.disable_torque_on_disconnect)
+            for name, cam in self.cameras.items():
+                cleanup.disconnect(f"camera '{name}'", cam)

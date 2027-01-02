@@ -14,6 +14,7 @@
 
 import abc
 import builtins
+import contextlib
 import logging
 from pathlib import Path
 
@@ -22,6 +23,7 @@ import draccus
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.motors import MotorCalibration, MotorsBusBase
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, ROBOTS
+from lerobot.utils.lifecycle import DeviceContext
 
 from .config import RobotConfig
 
@@ -30,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 # TODO(aliberts): action/obs typing such as Generic[ObsType, ActType] similar to gym.Env ?
 # https://github.com/Farama-Foundation/Gymnasium/blob/3287c869f9a48d99454306b0d4b4ec537f0f35e3/gymnasium/core.py#L23
-class Robot(abc.ABC):
+class Robot(DeviceContext):
     """
     The base abstract class for all LeRobot-compatible robots.
 
@@ -74,31 +76,13 @@ class Robot(abc.ABC):
     def __str__(self) -> str:
         return f"{self.id} {self.__class__.__name__}"
 
-    def __enter__(self):
-        """
-        Context manager entry.
-        Automatically connects to the camera.
-        """
-        self.connect()
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback) -> None:
-        """
-        Context manager exit.
-        Automatically disconnects, ensuring resources are released even on error.
-        """
-        self.disconnect()
-
     def __del__(self) -> None:
         """
         Destructor safety net.
         Attempts to disconnect if the object is garbage collected without cleanup.
         """
-        try:
-            if self.is_connected:
-                self.disconnect()
-        except Exception:  # nosec B110
-            pass
+        with contextlib.suppress(Exception):
+            self.disconnect()
 
     # TODO(aliberts): create a proper Feature class for this that links with datasets
     @property
@@ -140,7 +124,11 @@ class Robot(abc.ABC):
     @abc.abstractmethod
     def connect(self, calibrate: bool = True) -> None:
         """
-        Establish communication with the robot.
+        Establish communication with the robot and make it ready for use.
+
+        A repeated call on a connected device does nothing. Decorate the implementation
+        with :func:`lerobot.utils.lifecycle.idempotent_connect` to attempt rollback on
+        error or interruption. If rollback fails too, both errors propagate together.
 
         Args:
             calibrate (bool): If True, automatically calibrate the robot after connecting if it's not
@@ -157,10 +145,11 @@ class Robot(abc.ABC):
     @abc.abstractmethod
     def calibrate(self) -> None:
         """
-        Calibrate the robot if applicable. If not, this should be a no-op.
+        Explicitly calibrate the robot if applicable. If not, this should be a no-op.
 
         This method should collect any necessary data (e.g., motor offsets) and update the
-        :pyattr:`calibration` dictionary accordingly.
+        :pyattr:`calibration` dictionary accordingly. Implementations may offer
+        recalibration even when :pyattr:`is_calibrated` is already ``True``.
         """
         pass
 
@@ -208,6 +197,8 @@ class Robot(abc.ABC):
         """
         Apply any one-time or runtime configuration to the robot.
         This may include setting motor parameters, control modes, or initial state.
+
+        Calling this method repeatedly should safely reapply the desired configuration.
         """
         pass
 
@@ -240,5 +231,11 @@ class Robot(abc.ABC):
 
     @abc.abstractmethod
     def disconnect(self) -> None:
-        """Disconnect from the robot and perform any necessary cleanup."""
+        """Disconnect from the robot and perform any necessary cleanup.
+
+        This method is idempotent and may be called on a robot that was never connected
+        or is only partially connected. Implementations that own multiple resources
+        should release all of them before reporting failures; wrapping each release in a
+        :class:`lerobot.utils.lifecycle.Cleanup` step does exactly that.
+        """
         pass

@@ -22,7 +22,8 @@ from lerobot.motors import (
     MotorNormMode,
     SerialMotorsBus,
 )
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.decorators import check_if_not_connected
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..teleoperator import Teleoperator
 from .config_koch_leader import KochLeaderConfig
@@ -30,7 +31,7 @@ from .config_koch_leader import KochLeaderConfig
 logger = logging.getLogger(__name__)
 
 
-class KochLeader(Teleoperator):
+class KochLeader(Teleoperator, ConfiguredDevice):
     """
     - [Koch v1.0](https://github.com/AlexanderKoch-Koch/low_cost_robot), with and without the wrist-to-elbow
         expansion, developed by Alexander Koch from [Tau Robotics](https://tau-robotics.com)
@@ -66,11 +67,12 @@ class KochLeader(Teleoperator):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus.is_connected
+        return self._configured and self.bus.is_connected
 
-    @check_if_already_connected
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
-        self.bus.connect()
+        if not self.bus.is_connected:
+            self.bus.connect()
         if not self.is_calibrated and calibrate:
             logger.info(
                 "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
@@ -78,7 +80,6 @@ class KochLeader(Teleoperator):
             self.calibrate()
 
         self.configure()
-        logger.info(f"{self} connected.")
 
     @property
     def is_calibrated(self) -> bool:
@@ -135,7 +136,6 @@ class KochLeader(Teleoperator):
         # TODO(rcadene, aliberts): Implement force feedback
         raise NotImplementedError
 
-    @check_if_not_connected
     def disconnect(self) -> None:
-        self.bus.disconnect()
-        logger.info(f"{self} disconnected.")
+        with Cleanup(self) as cleanup:
+            cleanup.disconnect("the motor bus", self.bus)

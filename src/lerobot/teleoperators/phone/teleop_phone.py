@@ -26,9 +26,10 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from lerobot.lerobot_types import RobotAction
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.decorators import check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _hebi_available, _teleop_available, require_package
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect, join_thread
 from lerobot.utils.rotation import Rotation
 
 if TYPE_CHECKING or _hebi_available:
@@ -140,18 +141,17 @@ class IOSPhone(BasePhone, Teleoperator):
     def is_connected(self) -> bool:
         return self._group is not None
 
-    @check_if_already_connected
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
         logger.info("Connecting to IPhone, make sure to open the HEBI Mobile I/O app.")
         lookup = hebi.Lookup()
         time.sleep(2.0)
-        group = lookup.get_group_from_names(["HEBI"], ["mobileIO"])
-        if group is None:
+        self._group = lookup.get_group_from_names(["HEBI"], ["mobileIO"])
+        if self._group is None:
             raise RuntimeError("Mobile I/O not found — check name/family settings in the app.")
-        self._group = group
         # Reuse one feedback object across polls, as the HEBI SDK recommends for repetitive reads.
-        self._feedback = hebi.GroupFeedback(group.size)
-        logger.info(f"{self} connected to HEBI group with {group.size} module(s).")
+        self._feedback = hebi.GroupFeedback(self._group.size)
+        logger.info(f"{self} connected to HEBI group with {self._group.size} module(s).")
 
         if calibrate:
             self.calibrate()
@@ -321,7 +321,6 @@ class IOSPhone(BasePhone, Teleoperator):
             "phone.gripper_vel": gripper_vel,
         }
 
-    @check_if_not_connected
     def disconnect(self) -> None:
         self._group = None
         self._feedback = None
@@ -331,7 +330,7 @@ class IOSPhone(BasePhone, Teleoperator):
         self._analog_seen_at.clear()
 
 
-class AndroidPhone(BasePhone, Teleoperator):
+class AndroidPhone(BasePhone, Teleoperator, ConfiguredDevice):
     name = "android_phone"
 
     def __init__(self, config: PhoneConfig):
@@ -347,10 +346,12 @@ class AndroidPhone(BasePhone, Teleoperator):
 
     @property
     def is_connected(self) -> bool:
-        return self._teleop is not None
+        return self._configured and self._teleop_thread is not None and self._teleop_thread.is_alive()
 
-    @check_if_already_connected
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
+        if self._teleop is not None:
+            self.disconnect()
         logger.info("Starting teleop stream for Android...")
         self._teleop = Teleop()
         self._teleop.subscribe(self._android_callback)
@@ -389,6 +390,8 @@ class AndroidPhone(BasePhone, Teleoperator):
             moment the trigger was activated.
         """
         while True:
+            if self._teleop_thread is None or not self._teleop_thread.is_alive():
+                raise DeviceNotConnectedError("Android server stopped during calibration")
             with self._android_lock:
                 msg = self._latest_message or {}
 
@@ -476,13 +479,21 @@ class AndroidPhone(BasePhone, Teleoperator):
             "phone.gripper_vel": gripper_vel,
         }
 
-    @check_if_not_connected
     def disconnect(self) -> None:
-        self._teleop = None
-        if self._teleop_thread and self._teleop_thread.is_alive():
-            self._teleop_thread.join(timeout=1.0)
-            self._teleop_thread = None
-            self._latest_pose = None
+        with Cleanup(self) as cleanup:
+            if self._teleop is not None:
+                with cleanup.step("the Android server"):
+                    # TODO: Verify server shutdown when SpesRobotics/teleop implements stop() (a no-op in 0.1.5).
+                    self._teleop.stop()
+            if self._teleop_thread is not None:
+                with cleanup.step("the Android worker"):
+                    join_thread(self._teleop_thread, timeout=1.0)
+                    self._teleop_thread = None
+            if self._teleop_thread is None:
+                self._teleop = None
+                with self._android_lock:
+                    self._latest_pose = None
+                    self._latest_message = None
 
 
 class Phone(Teleoperator):

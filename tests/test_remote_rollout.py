@@ -213,18 +213,16 @@ def test_teardown_hold_failure_still_stops_engine_and_disconnects(monkeypatch, c
     assert "hold write failed" in caplog.text
 
 
-def test_engine_stop_failure_still_runs_local_shutdown(monkeypatch):
+def test_engine_stop_failure_disconnects_without_homing():
     engine = GateEngine()
     engine.failed = True
     engine.stop = Mock(side_effect=RuntimeError("remote close failed"))
     ctx, robot = make_dispatch_context(engine)
     strategy = BaseStrategy(BaseStrategyConfig())
     strategy._engine = engine
-    monkeypatch.setattr("lerobot.rollout.strategies.core.precise_sleep", lambda _: None)
     with pytest.raises(RuntimeError, match="remote close failed"):
         strategy._teardown_hardware(ctx.hardware)
-    assert robot.sent[0] == {"joint.pos": 7.0}
-    assert robot.sent[-1] == {"joint.pos": 0.0}
+    assert robot.sent == [{"joint.pos": 7.0}]  # Hold only. The engine may still be running.
     assert not robot.is_connected
 
 

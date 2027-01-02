@@ -22,8 +22,10 @@ from typing import TYPE_CHECKING, Any
 
 from lerobot.robots.unitree_g1.g1_utils import REMOTE_BUTTONS, REMOTE_KEYS, G1_29_JointArmIndex
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, TELEOPERATORS
+from lerobot.utils.decorators import check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _unitree_sdk_available
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 if TYPE_CHECKING or _unitree_sdk_available:
     from unitree_sdk2py.utils.joystick import Joystick
@@ -114,7 +116,7 @@ class WirelessRemote:
         )
 
 
-class UnitreeG1Teleoperator(Teleoperator):
+class UnitreeG1Teleoperator(Teleoperator, ConfiguredDevice):
     """
     Bimanual exoskeleton arms teleoperator for Unitree G1 arms.
 
@@ -135,6 +137,8 @@ class UnitreeG1Teleoperator(Teleoperator):
                 "Invalid exo config: set both left/right exo ports, or leave both empty for remote-only mode."
             )
         self._arm_control_enabled = left_exo_enabled and right_exo_enabled
+        if not self._arm_control_enabled:
+            logger.warning("Exo ports not fully configured; teleop will send joystick only (no arm actions)")
 
         # Setup calibration directory
         self.calibration_dir = (
@@ -183,9 +187,9 @@ class UnitreeG1Teleoperator(Teleoperator):
 
     @property
     def is_connected(self) -> bool:
-        if not self._arm_control_enabled:
-            return True
-        return self.left_arm.is_connected and self.right_arm.is_connected
+        return self._configured and (
+            not self._arm_control_enabled or (self.left_arm.is_connected and self.right_arm.is_connected)
+        )
 
     @property
     def is_calibrated(self) -> bool:
@@ -193,13 +197,13 @@ class UnitreeG1Teleoperator(Teleoperator):
             return True
         return self.left_arm.is_calibrated and self.right_arm.is_calibrated
 
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
         if not self._arm_control_enabled:
-            logger.warning("Exo ports not fully configured; teleop will send joystick only (no arm actions)")
             return
-
-        self.left_arm.connect(calibrate)
-        self.right_arm.connect(calibrate)
+        for arm in (self.left_arm, self.right_arm):
+            if not arm.is_connected:
+                arm.connect(calibrate)
 
         frozen_joints = [j.strip() for j in self.config.frozen_joints.split(",") if j.strip()]
         self.ik_helper = ExoskeletonIKHelper(frozen_joints=frozen_joints)
@@ -231,6 +235,7 @@ class UnitreeG1Teleoperator(Teleoperator):
     def configure(self) -> None:
         pass
 
+    @check_if_not_connected
     def get_action(self) -> dict[str, float]:
         if not self._arm_control_enabled:
             return self._wireless_state.to_action()
@@ -280,6 +285,7 @@ class UnitreeG1Teleoperator(Teleoperator):
             self._exo_state.rx, self._exo_state.ry = right.x, right.y
             self._exo_state.buttons[_RIGHT_EXO_BUTTON] = int(right.pressed)
 
+    @check_if_not_connected
     def send_feedback(self, feedback: dict[str, Any]) -> None:
         wireless_remote = feedback.get("wireless_remote")
         if wireless_remote is None:
@@ -289,8 +295,10 @@ class UnitreeG1Teleoperator(Teleoperator):
             self._wireless_state = remote
 
     def disconnect(self) -> None:
-        self.left_arm.disconnect()
-        self.right_arm.disconnect()
+        with Cleanup(self) as cleanup:
+            for side, arm in (("left", self.left_arm), ("right", self.right_arm)):
+                with cleanup.step(f"the {side} arm"):
+                    arm.disconnect()
 
     def run_visualization_loop(self):
         """Run interactive Meshcat visualization loop to verify tracking."""

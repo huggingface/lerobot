@@ -22,7 +22,8 @@ from typing import Any
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.motors import DamiaoMotorsBus, Motor, MotorCalibration, MotorNormMode, NameOrID
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.decorators import check_if_not_connected
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
@@ -35,7 +36,7 @@ from .config_openarm_follower import (
 logger = logging.getLogger(__name__)
 
 
-class OpenArmFollower(Robot):
+class OpenArmFollower(Robot, ConfiguredDevice):
     """
     OpenArms Follower Robot which uses CAN bus communication to control 7 DOF arm with a gripper.
     The arm uses Damiao motors in MIT control mode.
@@ -123,9 +124,13 @@ class OpenArmFollower(Robot):
     @property
     def is_connected(self) -> bool:
         """Check if robot is connected."""
-        return self.bus.is_connected and all(cam.is_connected for cam in self.cameras.values())
+        return (
+            self._configured
+            and self.bus.is_connected
+            and all(cam.is_connected for cam in self.cameras.values())
+        )
 
-    @check_if_already_connected
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
         """
         Connect to the robot and optionally calibrate.
@@ -133,24 +138,21 @@ class OpenArmFollower(Robot):
         We assume that at connection time, the arms are in a safe rest position,
         and torque can be safely disabled to run calibration if needed.
         """
-
-        # Connect to CAN bus
         logger.info(f"Connecting arm on {self.config.port}...")
-        self.bus.connect()
-
-        # Run calibration if needed
+        if not self.bus.is_connected:
+            self.bus.connect()
         if not self.is_calibrated and calibrate:
-            logger.info(f"No calibration file found for {self.id}, running calibration")
+            logger.info(
+                "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
+            )
             self.calibrate()
 
         for cam in self.cameras.values():
-            cam.connect()
+            if not cam.is_connected:
+                cam.connect()
 
         self.configure()
-
         self.bus.enable_torque()
-
-        logger.info(f"{self} connected.")
 
     @property
     def is_calibrated(self) -> bool:
@@ -338,15 +340,9 @@ class OpenArmFollower(Robot):
 
         return {f"{motor}.pos": val for motor, val in goal_pos.items()}
 
-    @check_if_not_connected
-    def disconnect(self):
+    def disconnect(self) -> None:
         """Disconnect from robot."""
-
-        # Disconnect CAN bus
-        self.bus.disconnect(self.config.disable_torque_on_disconnect)
-
-        # Disconnect cameras
-        for cam in self.cameras.values():
-            cam.disconnect()
-
-        logger.info(f"{self} disconnected.")
+        with Cleanup(self) as cleanup:
+            cleanup.disconnect("the motor bus", self.bus, self.config.disable_torque_on_disconnect)
+            for name, cam in self.cameras.items():
+                cleanup.disconnect(f"camera '{name}'", cam)

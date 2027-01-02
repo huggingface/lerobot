@@ -23,6 +23,7 @@ from lerobot.robots.so_follower import (
     SO100Follower,
     SO100FollowerConfig,
 )
+from lerobot.utils.errors import DeviceNotConnectedError
 
 
 def _make_bus_mock() -> MagicMock:
@@ -162,3 +163,29 @@ def test_configure_writes_position_pid_coefficients():
     bus_mock.write.assert_any_call("P_Coefficient", "shoulder_pan", 32)
     bus_mock.write.assert_any_call("I_Coefficient", "shoulder_pan", 1)
     bus_mock.write.assert_any_call("D_Coefficient", "shoulder_pan", 16)
+
+
+def test_user_commands_require_completed_setup(follower):
+    action = {"shoulder_pan.pos": 0.0}
+
+    def check_rejected():
+        with pytest.raises(DeviceNotConnectedError):
+            follower.send_action(action)
+
+    with patch.object(follower, "configure", side_effect=check_rejected):
+        follower.connect()
+
+    def fail_close(*args):
+        check_rejected()
+        raise OSError("close failed")
+
+    with (
+        patch.object(follower.bus, "disconnect", side_effect=fail_close),
+        pytest.raises(OSError, match="close failed"),
+    ):
+        follower.disconnect()
+
+    assert follower.bus.is_connected
+    check_rejected()
+    follower.bus.sync_write.assert_not_called()
+    follower.disconnect()

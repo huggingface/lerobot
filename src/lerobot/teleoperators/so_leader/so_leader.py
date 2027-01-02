@@ -22,7 +22,8 @@ from lerobot.motors import (
     MotorNormMode,
     SerialMotorsBus,
 )
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.decorators import check_if_not_connected
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..teleoperator import Teleoperator
 from .config_so_leader import SOLeaderTeleopConfig
@@ -51,7 +52,7 @@ _HOMING_POSITION_DIAGRAM = r"""
 """
 
 
-class SOLeader(Teleoperator):
+class SOLeader(Teleoperator, ConfiguredDevice):
     """Generic SO leader base for SO-100/101/10X teleoperators."""
 
     config_class = SOLeaderTeleopConfig
@@ -84,11 +85,12 @@ class SOLeader(Teleoperator):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus.is_connected
+        return self._configured and self.bus.is_connected
 
-    @check_if_already_connected
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
-        self.bus.connect()
+        if not self.bus.is_connected:
+            self.bus.connect()
         if not self.is_calibrated and calibrate:
             logger.info(
                 "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
@@ -96,7 +98,6 @@ class SOLeader(Teleoperator):
             self.calibrate()
 
         self.configure()
-        logger.info(f"{self} connected.")
 
     @property
     def is_calibrated(self) -> bool:
@@ -142,10 +143,9 @@ class SOLeader(Teleoperator):
         if goals:
             self.bus.sync_write("Goal_Position", goals)
 
-    @check_if_not_connected
     def disconnect(self) -> None:
-        self.bus.disconnect()
-        logger.info(f"{self} disconnected.")
+        with Cleanup(self) as cleanup:
+            cleanup.disconnect("the motor bus", self.bus)
 
 
 SO100Leader = SOLeader

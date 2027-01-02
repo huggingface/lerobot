@@ -108,3 +108,21 @@ def test_initial_length_guard_validates_the_instruction_actually_used(setup, rec
         finally:
             ctx.policy.inference.stop()
             robot.disconnect()
+
+
+def test_remote_setup_failure_releases_robot_client_and_recording(setup, monkeypatch):
+    cfg, client, robot, _ = setup
+    dataset = Mock()
+    setup_error = RuntimeError("engine failed")
+    close_error = OSError("disconnect failed")
+    monkeypatch.setattr(context, "_build_rollout_dataset", Mock(return_value=dataset))
+    monkeypatch.setattr(context, "RemoteInferenceEngine", Mock(side_effect=setup_error))
+    robot.disconnect.side_effect = close_error
+
+    with pytest.raises(ExceptionGroup) as errors:
+        context.build_remote_rollout_context(cfg, Event())
+
+    assert errors.value.exceptions == (setup_error, close_error)
+    robot.disconnect.assert_called_once_with()
+    assert client.closed.is_set()
+    dataset.finalize.assert_called_once_with()

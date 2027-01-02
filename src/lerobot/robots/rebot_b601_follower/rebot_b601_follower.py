@@ -23,9 +23,10 @@ from typing import TYPE_CHECKING, Any, cast
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.motors import MotorCalibration
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.decorators import check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _motorbridge_available, require_package
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
@@ -59,7 +60,7 @@ _GRIPPER_TARGET_VEL_MAX = 3.0
 _GRIPPER_HOLD_VEL_THRESHOLD = 0.25
 
 
-class RebotB601Follower(Robot):
+class RebotB601Follower(Robot, ConfiguredDevice):
     """Seeed Studio reBot B601 follower arm (6-DOF + gripper, CAN motors).
 
     Motor communication is handled by the ``motorbridge`` package over a CAN bus,
@@ -116,7 +117,12 @@ class RebotB601Follower(Robot):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus is not None and all(cam.is_connected for cam in self.cameras.values())
+        return (
+            self._configured
+            and self.bus is not None
+            and set(self.motors) == set(self.motor_names)
+            and all(cam.is_connected for cam in self.cameras.values())
+        )
 
     def _validate_control_config(self) -> None:
         if self.config.control_mode is ArmControlMode.POS_VEL:
@@ -136,24 +142,22 @@ class RebotB601Follower(Robot):
         ):
             raise ValueError("MIT impedance requires moving and holding gripper torque limits.")
 
-    @check_if_already_connected
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
         self._validate_control_config()
-        logger.info(
-            f"Connecting {self} on {self.config.port} "
-            f"(family={self.config.motor_family.value}, adapter={self.config.can_adapter})..."
-        )
-        if self.config.can_adapter == "damiao":
-            self.bus = MotorBridgeController.from_dm_serial(
-                serial_port=self.config.port,
-                baud=self.config.dm_serial_baud,
-            )
-        elif self.config.can_adapter == "socketcan":
-            self.bus = MotorBridgeController(channel=self.config.port)
-        else:
-            raise ValueError(
-                f"Unsupported can_adapter '{self.config.can_adapter}'. Use 'damiao' or 'socketcan'."
-            )
+        logger.info(f"Connecting {self} on {self.config.port} (adapter={self.config.can_adapter})...")
+        if self.bus is None:
+            if self.config.can_adapter == "damiao":
+                self.bus = MotorBridgeController.from_dm_serial(
+                    serial_port=self.config.port,
+                    baud=self.config.dm_serial_baud,
+                )
+            elif self.config.can_adapter == "socketcan":
+                self.bus = MotorBridgeController(channel=self.config.port)
+            else:
+                raise ValueError(
+                    f"Unsupported can_adapter '{self.config.can_adapter}'. Use 'damiao' or 'socketcan'."
+                )
 
         add_motor = (
             self.bus.add_damiao_motor
@@ -161,8 +165,9 @@ class RebotB601Follower(Robot):
             else self.bus.add_robstride_motor
         )
         for motor_name, (send_id, recv_id) in self._motor_can_ids.items():
+            if motor_name in self.motors:
+                continue
             self.motors[motor_name] = add_motor(send_id, recv_id, self.profile.motor_models[motor_name])
-
         self._reset_gripper_impedance_state()
 
         if not self.is_calibrated and calibrate:
@@ -172,10 +177,10 @@ class RebotB601Follower(Robot):
             self.calibrate()
 
         for cam in self.cameras.values():
-            cam.connect()
+            if not cam.is_connected:
+                cam.connect()
 
         self.configure()
-        logger.info(f"{self} connected.")
 
     @property
     def is_calibrated(self) -> bool:
@@ -441,23 +446,24 @@ class RebotB601Follower(Robot):
         limit = cast(float, limit)
         return max(-limit, min(limit, torque))
 
-    @check_if_not_connected
     def disconnect(self) -> None:
-        """Disconnect motors and cameras from the robot."""
-        if self.bus is None:
-            raise DeviceNotConnectedError(f"{self} motor bus is not initialized")
-        for motor in self.motors.values():
-            if self.config.disable_torque_on_disconnect:
-                motor.disable()
-            motor.clear_error()
-            motor.close()
+        with Cleanup(self) as cleanup:
+            for motor_name, motor in self.motors.items():
+                if self.config.disable_torque_on_disconnect:
+                    with cleanup.step(f"the torque of motor '{motor_name}'"):
+                        motor.disable()
+                with cleanup.step(f"the error state of motor '{motor_name}'"):
+                    motor.clear_error()
+                with cleanup.step(f"motor '{motor_name}'"):
+                    motor.close()
 
-        self.bus.close()
-        self.bus = None
-        self.motors = {}
+            if self.bus is not None:
+                with cleanup.step("the motor bus"):
+                    self.bus.close()
+                    self.bus = None
+                    self.motors = {}
 
-        for cam in self.cameras.values():
-            cam.disconnect()
+            for name, cam in self.cameras.items():
+                cleanup.disconnect(f"camera '{name}'", cam)
 
         self._reset_gripper_impedance_state()
-        logger.info(f"{self} disconnected.")

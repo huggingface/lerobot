@@ -37,6 +37,7 @@ from lerobot.robots.unitree_g1.g1_utils import (
     G1_29_JointArmIndex,
     G1_29_JointIndex,
 )
+from lerobot.utils.errors import DeviceNotConnectedError
 
 TOKEN_DIM = 64
 
@@ -194,6 +195,9 @@ def make_robot():
 
 def arm_for_publish(robot, mocks, kp_value: float = 50.0, kd_value: float = 1.0):
     """Attach the state that ``connect()`` would normally set up, for publish-only tests."""
+    robot._lowstate = mocks["lowstate_msg"]
+    robot.subscribe_thread = MagicMock()
+    robot.subscribe_thread.is_alive.side_effect = lambda: not robot._shutdown_event.is_set()
     robot.msg = mocks["lowcmd_default"]
     robot.crc = mocks["crc_mock"]
     robot.lowcmd_publisher = mocks["publisher_mock"]
@@ -236,7 +240,9 @@ class TestInitialState:
 
     def test_disconnect_is_safe_before_connect(self, make_robot):
         factory, _ = make_robot
-        factory().disconnect()
+        robot = factory()
+        robot.disconnect()
+        robot.disconnect()
 
     def test_name_and_config_class(self, make_robot):
         factory, _ = make_robot
@@ -388,14 +394,11 @@ class TestPositionHold:
     def test_hold_before_first_command_replays_the_echoed_token(self, make_robot):
         """Until a policy action arrives, the hold replays the token the controller echoes as
         state, so the echo must use the action keys (SONIC seeds it with the neutral token)."""
-        from lerobot.robots.unitree_g1.unitree_g1 import G1_29_LowState
-
-        factory, _ = make_robot
+        factory, mocks = make_robot
         controller = TokenController()
         echo = {key: 0.01 * i for i, key in enumerate(controller.observation_ft)}
         controller.observation_state = lambda: dict(echo)
-        robot = factory(controller=controller)
-        robot._lowstate = G1_29_LowState()  # get_observation() is empty until a state arrives
+        robot = arm_for_publish(factory(controller=controller), mocks)
         wrapper = thread_safe(robot)
         wrapper.configure_hold()
 
@@ -712,6 +715,57 @@ class TestReset:
 
 
 class TestDisconnect:
+    @pytest.mark.parametrize("worker", ["subscribe_thread", "_controller_thread"])
+    def test_failed_worker_blocks_commands(self, make_robot, worker):
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(), mocks)
+        setattr(robot, worker, threading.Thread())
+        assert not robot.is_connected
+        assert robot.get_observation() == {}
+        with pytest.raises(DeviceNotConnectedError):
+            robot.send_action({"kLeftShoulderPitch.q": 0.1})
+        robot.disconnect()
+        mocks["publisher_mock"].Write.assert_not_called()
+
+    def test_timed_out_worker_cannot_overwrite_the_passive_command(self, make_robot):
+        factory, mocks = make_robot
+        robot = arm_for_publish(hardware_mode(factory()), mocks)
+        worker = MagicMock()
+        robot._controller_thread = worker
+        with pytest.raises(TimeoutError):
+            robot.disconnect()
+
+        with pytest.raises(DeviceNotConnectedError):
+            robot.publish_lowcmd({"kLeftShoulderPitch.q": 0.1})
+        publisher = mocks["publisher_mock"].Write
+        publisher.assert_called_once()
+        assert all(motor.kp == motor.kd == 0 for motor in publisher.call_args.args[0].motor_cmd[:NUM_MOTORS])
+        worker.is_alive.return_value = False
+        robot.disconnect()
+
+    def test_camera_failure_before_command_setup_does_not_send_a_command(self, make_robot):
+        factory, mocks = make_robot
+        robot = hardware_mode(factory())
+        robot._lowstate = mocks["lowstate_msg"]
+        robot.lowcmd_publisher = mocks["publisher_mock"]
+        robot.disconnect()
+        assert robot.lowcmd_publisher is None
+        mocks["publisher_mock"].Write.assert_not_called()
+
+    def test_failed_passive_write_can_be_retried(self, make_robot):
+        factory, mocks = make_robot
+        robot = arm_for_publish(hardware_mode(factory()), mocks)
+        write = mocks["publisher_mock"].Write
+        write.side_effect = [OSError("passive write failed"), None]
+        with pytest.raises(OSError, match="passive write"):
+            robot.disconnect()
+        assert not robot.is_connected
+        with pytest.raises(DeviceNotConnectedError):
+            robot.send_action({})
+        robot.disconnect()
+        assert write.call_count == 2
+        assert robot.lowcmd_publisher is None
+
     def test_zero_torque_is_the_last_word(self, make_robot):
         """Going passive is only meaningful as the final command on the wire.
 
@@ -849,6 +903,7 @@ class TestEmbodimentDriver:
         with patch("lerobot.envs.make_env", return_value=wrapper) as make_env:
             try:
                 robot.connect()
+                subscriber = robot.subscribe_thread
                 assert robot.is_connected
                 assert robot.sim_env is env
                 make_env.assert_called_once_with(robot.config.sim_env)
@@ -863,7 +918,8 @@ class TestEmbodimentDriver:
             finally:
                 robot.disconnect()
         env.close.assert_called_once()
-        assert not robot.subscribe_thread.is_alive()
+        assert not subscriber.is_alive()
+        assert robot.subscribe_thread is None
 
     def test_g1_23_hardware_connect_uses_existing_backend(self, make_robot):
         factory, _ = make_robot
@@ -871,6 +927,7 @@ class TestEmbodimentDriver:
         with patch("lerobot.envs.make_env") as make_env:
             try:
                 robot.connect()
+                subscriber = robot.subscribe_thread
                 assert robot.is_connected
                 assert robot.sim_env is None
                 make_env.assert_not_called()
@@ -882,7 +939,8 @@ class TestEmbodimentDriver:
                     assert command.kp == robot.config.kp[joint.value]
             finally:
                 robot.disconnect()
-        assert not robot.subscribe_thread.is_alive()
+        assert not subscriber.is_alive()
+        assert robot.subscribe_thread is None
 
     def test_g1_23_simulation_is_rejected_before_transport(self, make_robot):
         factory, _ = make_robot
@@ -911,28 +969,20 @@ class TestEmbodimentDriver:
         assert other.embodiment is robot.embodiment
 
     def test_sparse_feedback_uses_wire_indices(self, make_robot):
-        factory, mocks = make_robot
-        robot = factory(embodiment="g1_23")
-        robot.lowstate_subscriber = mocks["subscriber_mock"]
-
-        def receive_once():
-            robot._shutdown_event.set()
-            return mocks["lowstate_msg"]
-
-        robot.lowstate_subscriber.Read.side_effect = receive_once
-        robot._subscribe_lowstate()
-        obs = robot.get_observation()
-        for joint in robot.joint_index:
-            assert obs[f"{joint.name}.q"] == pytest.approx(joint.value * 0.1)
-            assert obs[f"{joint.name}.dq"] == pytest.approx(joint.value * 0.01)
-            assert obs[f"{joint.name}.tau"] == pytest.approx(joint.value * 0.001)
-        assert len([key for key in obs if key.endswith(".q")]) == 23
-        assert len(robot._lowstate.motor_state) == NUM_MOTORS
-        transport_q = np.array([state.q for state in robot._lowstate.motor_state], dtype=np.float32)
-        transport_dq = np.array([state.dq for state in robot._lowstate.motor_state], dtype=np.float32)
-        assert np.isfinite(transport_q).all()
-        assert np.isfinite(transport_dq).all()
-        assert robot._lowstate.motor_state[20].q == pytest.approx(2.0)
+        factory, _ = make_robot
+        with hardware_mode(factory(embodiment="g1_23")) as robot:
+            obs = robot.get_observation()
+            for joint in robot.joint_index:
+                assert obs[f"{joint.name}.q"] == pytest.approx(joint.value * 0.1)
+                assert obs[f"{joint.name}.dq"] == pytest.approx(joint.value * 0.01)
+                assert obs[f"{joint.name}.tau"] == pytest.approx(joint.value * 0.001)
+            assert len([key for key in obs if key.endswith(".q")]) == 23
+            assert len(robot._lowstate.motor_state) == NUM_MOTORS
+            transport_q = np.array([state.q for state in robot._lowstate.motor_state], dtype=np.float32)
+            transport_dq = np.array([state.dq for state in robot._lowstate.motor_state], dtype=np.float32)
+            assert np.isfinite(transport_q).all()
+            assert np.isfinite(transport_dq).all()
+            assert robot._lowstate.motor_state[20].q == pytest.approx(2.0)
 
     def test_sparse_publication_clears_inactive_and_reserved_slots(self, make_robot):
         factory, mocks = make_robot

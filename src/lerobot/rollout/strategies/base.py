@@ -92,11 +92,3 @@ class BaseStrategy(RolloutStrategy):
         finally:
             logger.info("Base strategy control loop ended")
             timer.log_run_summary()
-
-    def teardown(self, ctx: RolloutContext) -> None:
-        """Disconnect hardware and stop inference."""
-        self._teardown_hardware(
-            ctx.hardware,
-            return_to_initial_position=ctx.runtime.cfg.return_to_initial_position,
-        )
-        logger.info("Base strategy teardown complete")

@@ -107,9 +107,8 @@ def calibrate(cfg: CalibrateConfig) -> None:
     elif isinstance(cfg.device, TeleoperatorConfig):
         device = make_teleoperator_from_config(cfg.device)
 
-    device.connect(calibrate=False)
-
     try:
+        device.connect(calibrate=False)
         device.calibrate()
     finally:
         device.disconnect()

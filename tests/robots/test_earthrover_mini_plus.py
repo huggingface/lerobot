@@ -103,6 +103,7 @@ class TestEveryRequestTargetsTheConfiguredSdk:
             # and otherwise `__del__` sends it for real after the mocks are gone.
             robot.disconnect()
 
+            robot.disconnect()
             calls = list(get.call_args_list) + list(post.call_args_list)
         return [call.args[0] for call in calls if call.args]
 
@@ -138,3 +139,22 @@ class TestAnUnreachableSdkIsNamedByItsConfiguredUrl:
         message = str(excinfo.value)
         assert REMOTE_URL in message, message
         assert DEFAULT_URL not in message, message
+
+
+def test_unacknowledged_stop_blocks_commands_until_retry():
+    robot = EarthRoverMiniPlus(EarthRoverMiniPlusConfig(sdk_url=REMOTE_URL))
+    with patch("requests.get", return_value=_ok_response()), patch("requests.post") as post:
+        robot.connect(calibrate=False)
+        post.return_value.status_code = 503
+        with pytest.raises(ConnectionError, match="503"):
+            robot.send_action({})
+        with pytest.raises(ConnectionError, match="503"):
+            robot.disconnect()
+        assert not robot.is_connected
+
+        post.return_value.status_code = 200
+        robot.connect(calibrate=False)
+        assert robot.is_connected
+        assert post.call_count == 3
+        assert post.call_args.kwargs["json"]["command"] == {"linear": 0.0, "angular": 0.0, "lamp": 0}
+        robot.disconnect()

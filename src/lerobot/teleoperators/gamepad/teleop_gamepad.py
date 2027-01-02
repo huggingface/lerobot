@@ -21,8 +21,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lerobot.lerobot_types import RobotAction
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.decorators import check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
+from lerobot.utils.lifecycle import idempotent_connect
 
 from ..teleoperator import Teleoperator
 from ..utils import TeleopEvents
@@ -76,7 +77,7 @@ class GamepadTeleop(Teleoperator):
     def feedback_features(self) -> dict:
         return {}
 
-    @check_if_already_connected
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
         if self.hidapi_fallback:
             from .gamepad_utils import GamepadControllerHID

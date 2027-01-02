@@ -26,7 +26,8 @@ from lerobot.motors import (
     RangeFinderGUI,
     SerialMotorsBus,
 )
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.decorators import check_if_not_connected
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..robot import Robot
 from .config_hope_jr import HopeJrHandConfig
@@ -59,7 +60,7 @@ LEFT_HAND_INVERSIONS = [
 ]
 
 
-class HopeJrHand(Robot):
+class HopeJrHand(Robot, ConfiguredDevice):
     config_class = HopeJrHandConfig
     name = "hope_jr_hand"
     supports_position_hold = True
@@ -122,20 +123,24 @@ class HopeJrHand(Robot):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus.is_connected and all(cam.is_connected for cam in self.cameras.values())
+        return (
+            self._configured
+            and self.bus.is_connected
+            and all(cam.is_connected for cam in self.cameras.values())
+        )
 
-    @check_if_already_connected
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
-        self.bus.connect()
+        if not self.bus.is_connected:
+            self.bus.connect()
         if not self.is_calibrated and calibrate:
             self.calibrate()
 
-        # Connect the cameras
         for cam in self.cameras.values():
-            cam.connect()
+            if not cam.is_connected:
+                cam.connect()
 
         self.configure()
-        logger.info(f"{self} connected.")
 
     @property
     def is_calibrated(self) -> bool:
@@ -189,10 +194,8 @@ class HopeJrHand(Robot):
         self.bus.sync_write("Goal_Position", goal_pos)
         return action
 
-    @check_if_not_connected
-    def disconnect(self):
-        self.bus.disconnect(self.config.disable_torque_on_disconnect)
-        for cam in self.cameras.values():
-            cam.disconnect()
-
-        logger.info(f"{self} disconnected.")
+    def disconnect(self) -> None:
+        with Cleanup(self) as cleanup:
+            cleanup.disconnect("the motor bus", self.bus, self.config.disable_torque_on_disconnect)
+            for name, cam in self.cameras.items():
+                cleanup.disconnect(f"camera '{name}'", cam)

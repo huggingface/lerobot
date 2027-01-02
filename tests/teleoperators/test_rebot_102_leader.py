@@ -69,6 +69,10 @@ def test_action_features_match_joints():
 
 def test_connect_disconnect(leader):
     assert leader.is_connected
+    leader.connect(calibrate=False)
+    assert leader.is_connected
+
+    leader.disconnect()
     leader.disconnect()
     assert not leader.is_connected
 
@@ -161,3 +165,23 @@ def test_bimanual_prefixes_features():
     assert any(k.startswith("right_") for k in teleop.action_features)
     assert "left_gripper.pos" in teleop.action_features
     assert "right_gripper.pos" in teleop.action_features
+
+
+def test_failed_probe_and_close_require_a_new_probe():
+    cfg = RebotArm102LeaderTeleopConfig(port="/dev/null")
+    bus = _make_bus_mock(cfg.joint_ids)
+    bus.ping.return_value = False
+    bus.close.side_effect = [OSError("close failed"), None, None]
+    with (
+        patch(f"{_MODULE}.require_package", lambda *a, **kw: None),
+        patch(f"{_MODULE}.FashionStarServo", return_value=bus),
+    ):
+        leader = RebotArm102Leader(cfg)
+        with pytest.raises(ExceptionGroup):
+            leader.connect(calibrate=False)
+        assert not leader.is_connected
+        bus.ping.return_value = True
+        leader.connect(calibrate=False)
+        assert bus.ping.call_count == 1 + len(cfg.joint_ids)
+        assert leader.is_connected
+        leader.disconnect()

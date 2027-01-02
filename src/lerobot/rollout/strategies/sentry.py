@@ -256,8 +256,8 @@ class SentryStrategy(RolloutStrategy):
                 "the robot will hold position until it completes..."
             )
 
-    def teardown(self, ctx: RolloutContext) -> None:
-        """Flush pending pushes, finalise the dataset, and disconnect hardware."""
+    def _finalize_recording(self, ctx: RolloutContext) -> None:
+        """Flush pending pushes and finalise the dataset."""
         play_sounds = ctx.runtime.cfg.play_sounds
         logger.info("Stopping sentry recording")
         log_say("Stopping sentry recording", play_sounds)
@@ -290,12 +290,6 @@ class SentryStrategy(RolloutStrategy):
                 ):
                     logger.info("Dataset uploaded to hub")
                     log_say("Dataset uploaded to hub", play_sounds)
-
-        self._teardown_hardware(
-            ctx.hardware,
-            return_to_initial_position=ctx.runtime.cfg.return_to_initial_position,
-        )
-        logger.info("Sentry strategy teardown complete")
 
     def _background_push(self, dataset: LeRobotDataset, cfg: RolloutConfig) -> None:
         """Queue a Hub push on the single-worker executor.

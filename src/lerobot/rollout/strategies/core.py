@@ -34,6 +34,7 @@ from lerobot.utils.action_interpolator import ActionInterpolator
 from lerobot.utils.constants import OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.feature_utils import build_dataset_frame
+from lerobot.utils.lifecycle import Cleanup
 from lerobot.utils.robot_utils import precise_sleep
 from lerobot.utils.visualization_utils import log_visualization_data
 
@@ -291,47 +292,33 @@ class RolloutStrategy(abc.ABC):
         if self._interpolator is not None:
             self._interpolator.reset()
         self._cached_obs_processed = None
-        try:
-            if self._engine is not None:
-                logger.info("Stopping inference engine...")
-                if self._engine.failed and wrapper.supports_hold and wrapper.hardware_failure is None:
-                    try:
-                        wrapper.hold()
-                    except Exception:
-                        logger.exception("Fault hold failed; skipping further shutdown movement")
-                self._engine.stop()
-        finally:
-            robot = wrapper.inner
+        robot = wrapper.inner
+        with Cleanup("the rollout hardware") as cleanup:
+            # Returning home requires exclusive control. A failed stop must skip motion,
+            # and neither a failed status read nor an interrupted move may skip disconnect.
             try:
-                if robot.is_connected:
+                if self._engine is not None:
                     try:
-                        if wrapper.hardware_failure is not None:
-                            logger.warning(
-                                "Skipping return-to-initial-position: robot I/O failed: %s",
-                                wrapper.hardware_failure,
-                            )
-                        elif not return_to_initial_position:
-                            logger.info("Skipping return-to-initial-position: disabled by config")
-                        elif not hw.initial_position:
-                            logger.info("Skipping return-to-initial-position: no initial position captured")
-                        else:
-                            logger.info("Returning robot to initial position before shutdown...")
-                            self.return_to_initial_position(hw)
+                        if self._engine.failed and wrapper.supports_hold and wrapper.hardware_failure is None:
+                            wrapper.hold()
+                    except Exception:
+                        logger.exception("Fault hold failed, skipping further shutdown movement")
                     finally:
-                        torque_setting = getattr(
-                            getattr(robot, "config", None), "disable_torque_on_disconnect", "unspecified"
-                        )
-                        logger.info(
-                            "Disconnecting robot: disable_torque_on_disconnect=%s; "
-                            "a prior hold command does not guarantee pose retention after disconnect",
-                            torque_setting,
-                        )
-                        robot.disconnect()
+                        self._engine.stop()
+                if wrapper.hardware_failure is not None:
+                    logger.warning(
+                        "Skipping return-to-initial-position: robot I/O failed: %s", wrapper.hardware_failure
+                    )
+                elif return_to_initial_position and hw.initial_position and robot.is_connected:
+                    logger.info("Returning robot to initial position before shutdown...")
+                    self.return_to_initial_position(hw)
+                logger.info("Disconnecting robot...")
             finally:
-                teleop = hw.teleop
-                if teleop is not None and teleop.is_connected:
-                    logger.info("Disconnecting teleoperator...")
-                    teleop.disconnect()
+                with cleanup.step("the robot"):
+                    robot.disconnect()
+                if hw.teleop is not None:
+                    with cleanup.step("the teleoperator"):
+                        hw.teleop.disconnect()
 
     @staticmethod
     def return_to_initial_position(hw: HardwareContext, duration_s: float = 3.0, fps: int = 50) -> bool:
@@ -415,9 +402,17 @@ class RolloutStrategy(abc.ABC):
         re-primes at every ``/start``, and each segment gets its own cadence report.
         """
 
-    @abc.abstractmethod
     def teardown(self, ctx: RolloutContext) -> None:
-        """Cleanup: finalize dataset, stop threads, disconnect hardware."""
+        """Release hardware before waiting for dataset writes or uploads."""
+        with Cleanup("the rollout strategy") as cleanup:
+            with cleanup.step("hardware"):
+                self._teardown_hardware(ctx.hardware, ctx.runtime.cfg.return_to_initial_position)
+            with cleanup.step("recording"):
+                self._finalize_recording(ctx)
+
+    def _finalize_recording(self, ctx: RolloutContext) -> None:
+        """Stop listeners and finish recordings. The default strategy records nothing."""
+        return None
 
 
 # ---------------------------------------------------------------------------

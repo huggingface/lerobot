@@ -14,6 +14,7 @@
 
 import abc
 import builtins
+import contextlib
 import logging
 from pathlib import Path
 from typing import Any
@@ -26,13 +27,14 @@ from lerobot.motors import (
     MotorsBusBase,
 )
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, TELEOPERATORS
+from lerobot.utils.lifecycle import DeviceContext
 
 from .config import TeleoperatorConfig
 
 logger = logging.getLogger(__name__)
 
 
-class Teleoperator(abc.ABC):
+class Teleoperator(DeviceContext):
     """
     The base abstract class for all LeRobot-compatible teleoperation devices.
 
@@ -64,31 +66,13 @@ class Teleoperator(abc.ABC):
     def __str__(self) -> str:
         return f"{self.id} {self.__class__.__name__}"
 
-    def __enter__(self):
-        """
-        Context manager entry.
-        Automatically connects to the camera.
-        """
-        self.connect()
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback) -> None:
-        """
-        Context manager exit.
-        Automatically disconnects, ensuring resources are released even on error.
-        """
-        self.disconnect()
-
     def __del__(self) -> None:
         """
         Destructor safety net.
         Attempts to disconnect if the object is garbage collected without cleanup.
         """
-        try:
-            if self.is_connected:
-                self.disconnect()
-        except Exception:  # nosec B110
-            pass
+        with contextlib.suppress(Exception):
+            self.disconnect()
 
     @property
     @abc.abstractmethod
@@ -128,7 +112,11 @@ class Teleoperator(abc.ABC):
     @abc.abstractmethod
     def connect(self, calibrate: bool = True) -> None:
         """
-        Establish communication with the teleoperator.
+        Establish communication with the teleoperator and make it ready for use.
+
+        A repeated call on a connected device does nothing. Decorate the implementation
+        with :func:`lerobot.utils.lifecycle.idempotent_connect` to attempt rollback on
+        error or interruption. If rollback fails too, both errors propagate together.
 
         Args:
             calibrate (bool): If True, automatically calibrate the teleoperator after connecting if it's not
@@ -145,10 +133,11 @@ class Teleoperator(abc.ABC):
     @abc.abstractmethod
     def calibrate(self) -> None:
         """
-        Calibrate the teleoperator if applicable. If not, this should be a no-op.
+        Explicitly calibrate the teleoperator if applicable. If not, this should be a no-op.
 
         This method should collect any necessary data (e.g., motor offsets) and update the
-        :pyattr:`calibration` dictionary accordingly.
+        :pyattr:`calibration` dictionary accordingly. Implementations may offer
+        recalibration even when :pyattr:`is_calibrated` is already ``True``.
         """
         pass
 
@@ -195,6 +184,8 @@ class Teleoperator(abc.ABC):
         """
         Apply any one-time or runtime configuration to the teleoperator.
         This may include setting motor parameters, control modes, or initial state.
+
+        Calling this method repeatedly should safely reapply the desired configuration.
         """
         pass
 
@@ -226,5 +217,11 @@ class Teleoperator(abc.ABC):
 
     @abc.abstractmethod
     def disconnect(self) -> None:
-        """Disconnect from the teleoperator and perform any necessary cleanup."""
+        """Disconnect from the teleoperator and perform any necessary cleanup.
+
+        This method is idempotent and may be called on a teleoperator that was never
+        connected or is only partially connected. Implementations that own multiple
+        resources should release all of them before reporting failures; wrapping each
+        release in a :class:`lerobot.utils.lifecycle.Cleanup` step does exactly that.
+        """
         pass

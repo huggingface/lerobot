@@ -24,7 +24,8 @@ from lerobot.motors import (
     MotorNormMode,
     SerialMotorsBus,
 )
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.decorators import check_if_not_connected
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..teleoperator import Teleoperator
 from .config_omx_leader import OmxLeaderConfig
@@ -32,7 +33,7 @@ from .config_omx_leader import OmxLeaderConfig
 logger = logging.getLogger(__name__)
 
 
-class OmxLeader(Teleoperator):
+class OmxLeader(Teleoperator, ConfiguredDevice):
     """
     - [OMX](https://github.com/ROBOTIS-GIT/open_manipulator),
         expansion, developed by Woojin Wie and Junha Cha from [ROBOTIS](https://ai.robotis.com/)
@@ -67,11 +68,12 @@ class OmxLeader(Teleoperator):
 
     @property
     def is_connected(self) -> bool:
-        return self.bus.is_connected
+        return self._configured and self.bus.is_connected
 
-    @check_if_already_connected
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
-        self.bus.connect()
+        if not self.bus.is_connected:
+            self.bus.connect()
         if not self.is_calibrated and calibrate:
             logger.info(
                 "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
@@ -79,7 +81,6 @@ class OmxLeader(Teleoperator):
             self.calibrate()
 
         self.configure()
-        logger.info(f"{self} connected.")
 
     @property
     def is_calibrated(self) -> bool:
@@ -158,7 +159,6 @@ class OmxLeader(Teleoperator):
         # TODO(rcadene, aliberts): Implement force feedback
         raise NotImplementedError
 
-    @check_if_not_connected
     def disconnect(self) -> None:
-        self.bus.disconnect()
-        logger.info(f"{self} disconnected.")
+        with Cleanup(self) as cleanup:
+            cleanup.disconnect("the motor bus", self.bus)

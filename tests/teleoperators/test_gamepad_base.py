@@ -32,7 +32,6 @@ from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProces
 from lerobot.teleoperators import TeleoperatorConfig, make_teleoperator_from_config
 from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
 from lerobot.teleoperators.gamepad import GamepadTeleop, GamepadTeleopConfig
-from lerobot.utils.errors import DeviceAlreadyConnectedError
 from tests.mocks.mock_teleop import MockTeleopConfig
 
 
@@ -118,8 +117,7 @@ def test_repeated_connect_preserves_the_active_gamepad(tmp_path):
     with patch("lerobot.teleoperators.gamepad.gamepad_utils.GamepadController", return_value=backend):
         try:
             base.connect()
-            with pytest.raises(DeviceAlreadyConnectedError):
-                base.connect()
+            base.connect()
             assert base.gamepad is backend
             backend.start.assert_called_once()
             backend.stop.assert_not_called()

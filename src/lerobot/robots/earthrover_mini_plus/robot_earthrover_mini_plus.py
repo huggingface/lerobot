@@ -25,8 +25,9 @@ import requests
 
 from lerobot.cameras import Camera
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.decorators import check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
+from lerobot.utils.lifecycle import Cleanup, ConfiguredDevice, idempotent_connect
 
 from ..robot import Robot
 from .config_earthrover_mini_plus import EarthRoverMiniPlusConfig
@@ -70,7 +71,7 @@ OBS_WHEEL_RPM_2 = "wheel_rpm_2"
 OBS_WHEEL_RPM_3 = "wheel_rpm_3"
 
 
-class EarthRoverMiniPlus(Robot):
+class EarthRoverMiniPlus(Robot, ConfiguredDevice):
     """
     EarthRover Mini Plus robot controlled via Frodobots SDK HTTP API.
 
@@ -119,9 +120,9 @@ class EarthRoverMiniPlus(Robot):
     @property
     def is_connected(self) -> bool:
         """Check if robot is connected to SDK."""
-        return self._is_connected
+        return self._configured and self._is_connected
 
-    @check_if_already_connected
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
         """Connect to robot via Frodobots SDK.
 
@@ -129,10 +130,8 @@ class EarthRoverMiniPlus(Robot):
             calibrate: Not used for SDK-based robot (kept for API compatibility)
 
         Raises:
-            DeviceAlreadyConnectedError: If robot is already connected
             DeviceNotConnectedError: If cannot connect to SDK server
         """
-
         # Verify SDK is running and accessible
         try:
             response = requests.get(f"{self.sdk_base_url}/data", timeout=10.0)
@@ -353,34 +352,24 @@ class EarthRoverMiniPlus(Robot):
         linear = float(action.get(ACTION_LINEAR_VEL, 0.0))
         angular = float(action.get(ACTION_ANGULAR_VEL, 0.0))
 
-        try:
-            self._send_command_to_sdk(linear, angular)
-        except Exception as e:
-            logger.error(f"Error sending action: {e}")
+        self._send_command_to_sdk(linear, angular)
 
         return {
             ACTION_LINEAR_VEL: linear,
             ACTION_ANGULAR_VEL: angular,
         }
 
-    @check_if_not_connected
     def disconnect(self) -> None:
         """Disconnect from robot.
 
         Stops the robot and closes connection to SDK.
 
-        Raises:
-            DeviceNotConnectedError: If robot is not connected
         """
-
-        # Stop the robot before disconnecting
-        try:
-            self._send_command_to_sdk(0.0, 0.0)
-        except Exception as e:
-            logger.warning(f"Failed to stop robot during disconnect: {e}")
-
-        self._is_connected = False
-        logger.info(f"{self.name} disconnected")
+        with Cleanup(self) as cleanup:
+            if self._is_connected:
+                with cleanup.step("the mobile base"):
+                    self._send_command_to_sdk(0.0, 0.0)
+                    self._is_connected = False
 
     # Private helper methods for SDK communication
 
@@ -528,36 +517,12 @@ class EarthRoverMiniPlus(Robot):
             "rpms": [],
         }
 
-    def _send_command_to_sdk(self, linear: float, angular: float, lamp: int = 0) -> bool:
-        """Send control command to SDK.
-
-        Args:
-            linear: Linear velocity command (-1 to 1)
-            angular: Angular velocity command (-1 to 1)
-            lamp: Lamp control (0=off, 1=on)
-
-        Returns:
-            bool: True if command sent successfully, False otherwise
-
-        Note:
-            Uses POST /control endpoint. Commands are sent as JSON payload.
-        """
-        try:
-            payload = {
-                "command": {
-                    "linear": linear,
-                    "angular": angular,
-                    "lamp": lamp,
-                }
-            }
-
-            response = requests.post(
-                f"{self.sdk_base_url}/control",
-                json=payload,
-                timeout=1.0,
-            )
-
-            return response.status_code == 200
-        except Exception as e:
-            logger.error(f"Error sending command: {e}")
-            return False
+    def _send_command_to_sdk(self, linear: float, angular: float, lamp: int = 0) -> None:
+        """Send a velocity command and require the SDK to acknowledge it."""
+        response = requests.post(
+            f"{self.sdk_base_url}/control",
+            json={"command": {"linear": linear, "angular": angular, "lamp": lamp}},
+            timeout=1.0,
+        )
+        if response.status_code != 200:
+            raise ConnectionError(f"SDK rejected the control command (HTTP {response.status_code})")

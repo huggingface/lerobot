@@ -197,9 +197,13 @@ def teleop_remote_only():
 def test_remote_only_connect(teleop_remote_only):
     """Remote-only mode should connect immediately without serial ports."""
     teleop = teleop_remote_only
-    teleop.connect()
-    assert teleop.is_connected
-    assert not teleop._arm_control_enabled
+    assert not teleop.is_connected
+    with teleop:
+        teleop.connect()
+        assert teleop.is_connected
+        assert not teleop._arm_control_enabled
+    assert not teleop.is_connected
+    teleop.disconnect()
 
 
 def test_remote_only_action_features(teleop_remote_only):
@@ -277,12 +281,13 @@ def teleop_with_exo(tmp_path):
         calibration_dir=tmp_path,
     )
     teleop = UnitreeG1Teleoperator(cfg)
-    teleop.ik_helper = MagicMock(compute_g1_joints_from_exo=MagicMock(return_value={"left_shoulder.q": 0.1}))
     teleop.left_arm = MagicMock(read_raw=MagicMock(return_value=[0] * 16), angles_from_raw=MagicMock())
     teleop.right_arm = MagicMock(read_raw=MagicMock(return_value=[0] * 16), angles_from_raw=MagicMock())
     teleop.left_arm.joystick_from_raw.return_value = ExoJoystickState(x=0.0, y=0.0, pressed=False)
     teleop.right_arm.joystick_from_raw.return_value = ExoJoystickState(x=0.0, y=0.0, pressed=False)
-    yield teleop
+    with patch("lerobot.teleoperators.unitree_g1.unitree_g1.ExoskeletonIKHelper"), teleop:
+        teleop.ik_helper.compute_g1_joints_from_exo.return_value = {"left_shoulder.q": 0.1}
+        yield teleop
 
 
 def test_exo_joystick_drives_when_wireless_idle(teleop_with_exo):
