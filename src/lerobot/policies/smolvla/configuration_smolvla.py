@@ -88,6 +88,7 @@ class SmolVLAConfig(PreTrainedConfig):
     add_image_special_tokens: bool = False  # Whether to use special image tokens around image features.
 
     attention_mode: str = "cross_attn"
+    attention_implementation: str = "eager"  # "eager" or "sdpa"
 
     prefix_length: int = -1
 
@@ -111,6 +112,11 @@ class SmolVLAConfig(PreTrainedConfig):
         super().__post_init__()
 
         """Input validation (not exhaustive)."""
+        if self.attention_implementation not in ("eager", "sdpa"):
+            raise ValueError(
+                f"Unsupported attention_implementation: {self.attention_implementation!r}. "
+                "Expected one of ('eager', 'sdpa')."
+            )
         if self.n_action_steps > self.chunk_size:
             raise ValueError(
                 f"The chunk size is the upper bound for the number of action steps per model invocation. Got "
