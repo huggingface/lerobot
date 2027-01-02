@@ -21,8 +21,22 @@ import numpy as np
 
 from lerobot.utils.constants import OBS_ENV_STATE, OBS_IMAGE, OBS_IMAGES, OBS_STATE, OBS_STR
 
+try:
+    import cv2
+except ImportError:
+    cv2 = None  # type: ignore[assignment]
+
 # Same as lerobot.lerobot_types.RobotObservation, redefined here so integrations don't import torch.
 RobotObservation = dict[str, Any]
+
+
+def _rotate_180_hwc(image: np.ndarray) -> np.ndarray:
+    """Return a fresh C-contiguous 180-degree rotation of an HWC uint8 image."""
+    # NumPy's generic N-D copy drops out of SIMD on negative strides; cv2.rotate uses
+    # vectorized RGB reversal directly into a fresh contiguous buffer when pixels are contiguous.
+    if cv2 is not None and image.size > 0 and image.strides[2] == 1 and image.strides[1] == 3:
+        return cv2.rotate(image, cv2.ROTATE_180)
+    return np.ascontiguousarray(image[::-1, ::-1])
 
 
 def canonical_observation(
@@ -47,8 +61,10 @@ def canonical_observation(
                     f"got {image.shape}, {image.dtype}"
                 )
             if flip_images:
-                image = image[::-1, ::-1]
-            result[key] = np.ascontiguousarray(image)
+                image = _rotate_180_hwc(image)
+            elif not image.flags.c_contiguous:
+                image = np.ascontiguousarray(image)
+            result[key] = image
     for raw, canonical in (("agent_pos", OBS_STATE), ("environment_state", OBS_ENV_STATE)):
         if raw in obs:
             result[canonical] = np.asarray(obs[raw], dtype=np.float32)
