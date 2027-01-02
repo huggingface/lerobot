@@ -42,7 +42,7 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 from tests.fixtures.dummy_checkpoint_policy import (
     make_dummy_policy,
 )
-from tests.fixtures.toy_env import ToyEnvConfig
+from tests.fixtures.toy_env import ToyEnv, ToyEnvConfig
 from tests.policies.flux3.helpers import task_config
 
 pytestmark = pytest.mark.dataset
@@ -230,6 +230,52 @@ def test_eval_info_keeps_each_episode_seed_when_the_environment_measures_nothing
     assert episode["seed"] == 0 and episode["success"] == metrics["successes"][0]
     assert "metrics" not in episode
     json.dumps(info)  # eval_info.json must stay serializable
+
+
+class _StateOnlyToyEnv(ToyEnv):
+    def __init__(self):
+        super().__init__()
+        self.observation_space = gym.spaces.Dict({"agent_pos": self.observation_space["agent_pos"]})
+
+    def _obs(self):
+        return {"agent_pos": self.state.copy()}
+
+
+@pytest.mark.parametrize(("env_cls", "n_videos"), [(ToyEnv, 1), (_StateOnlyToyEnv, 0)])
+def test_eval_writes_videos_only_for_envs_with_an_rgb_observation(
+    tmp_path, monkeypatch, caplog, env_cls, n_videos
+):
+    class _Policy(nn.Module):
+        def reset(self):
+            pass
+
+        def select_action(self, observation):
+            return torch.zeros(observation[OBS_STATE].shape[0], 2)
+
+    PreTrainedPolicy.register(_Policy)  # eval_policy checks the type; no weights are needed here
+    monkeypatch.setattr("tests.fixtures.toy_env.ToyEnv", env_cls)
+    preprocessor, postprocessor = make_policy_processor_pipelines([], [])
+    envs = make_env(ToyEnvConfig(), n_envs=2)
+    try:
+        info = eval_policy_all(
+            envs,
+            _Policy(),
+            env_preprocessor=PolicyProcessorPipeline(steps=[]),
+            env_postprocessor=PolicyProcessorPipeline(steps=[]),
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+            n_episodes=2,
+            max_episodes_rendered=1,
+            videos_dir=tmp_path / "videos",
+            start_seed=0,
+        )
+    finally:
+        envs["reach"][0].close()
+
+    assert info["overall"]["n_episodes"] == 2
+    assert len(info["overall"]["video_paths"]) == n_videos
+    assert len(list(tmp_path.rglob("*.mp4"))) == n_videos
+    assert ("no RGB observation" in caplog.text) == (n_videos == 0)
 
 
 def test_rollout_ends_at_the_step_cap_below_the_env_limit():

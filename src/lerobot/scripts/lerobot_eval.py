@@ -532,6 +532,16 @@ def eval_policy(
     # divisible by env.num_envs we end up discarding some data in the last batch.
     n_batches = n_episodes // env.num_envs + int((n_episodes % env.num_envs) != 0)
 
+    # Simulators render from their latest RGB observation, so an env without one has no video to write.
+    descriptor = getattr(env, "descriptor", None)
+    if (
+        max_episodes_rendered > 0
+        and descriptor is not None
+        and not any(feature.kind == "rgb" for feature in descriptor.features)
+    ):
+        logger.warning("Not writing eval videos: this environment exposes no RGB observation.")
+        max_episodes_rendered = 0
+
     # Keep track of some metrics.
     sum_rewards = []
     max_rewards = []
