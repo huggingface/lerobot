@@ -33,9 +33,11 @@ import torch
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
+import pandas as pd  # noqa: E402
+
 from lerobot.datasets import LeRobotDataset, register_dataset_reader, storage as storage_module
 from lerobot.datasets.dataset_reader import DatasetReader
-from lerobot.datasets.io_utils import hf_transform_to_torch
+from lerobot.datasets.io_utils import hf_transform_to_torch, load_nested_dataset
 from lerobot.datasets.storage import (
     _DATASET_READER_MODULES,
     DEFAULT_STORAGE_FORMAT,
@@ -105,6 +107,60 @@ def test_load_rejects_language_columns_missing_from_metadata(tmp_path, lerobot_d
 
     with pytest.raises(ValueError, match=r"language feature\(s\) missing from metadata.*language_events"):
         dataset.reader.load_and_activate()
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["chunk-101/file-000", "chunk-999/file-000", "chunk-1000/file-000"],
+        ["chunk-000/file-101", "chunk-000/file-999", "chunk-000/file-1000"],
+    ],
+    ids=["chunk", "file"],
+)
+def test_load_nested_dataset_orders_files_by_index(tmp_path, names):
+    """Rows follow the chunk/file indices, also when these outgrow their 3-digit padding."""
+    for index, name in enumerate(names):
+        path = tmp_path / f"{name}.parquet"
+        path.parent.mkdir(exist_ok=True)
+        pd.DataFrame({"index": [index]}).to_parquet(path)
+
+    assert load_nested_dataset(tmp_path)["index"][:] == [0, 1, 2]
+
+
+@pytest.mark.parametrize("episodes", [None, [0, 1, 2]], ids=["all", "selected"])
+def test_episodes_metadata_beyond_999_chunks(tmp_path, empty_lerobot_dataset_factory, episodes):
+    """``meta.episodes[i]`` stays episode ``i``, so windows and video files are those of the item's episode."""
+    lengths = [4, 6, 5]
+    features = {"action": {"dtype": "float32", "shape": (2,), "names": None}}
+    dataset = empty_lerobot_dataset_factory(root=tmp_path / "ds", features=features, use_videos=False)
+    for ep_idx, length in enumerate(lengths):
+        for frame_idx in range(length):
+            dataset.add_frame(
+                {"action": torch.tensor([ep_idx, frame_idx], dtype=torch.float32), "task": "task"}
+            )
+        dataset.save_episode()
+    dataset.finalize()
+
+    # Spread the episodes over chunks that are 100, 1000, 101 in text order.
+    (source,) = (dataset.root / "meta/episodes").glob("*/*.parquet")
+    metadata = pd.read_parquet(source)
+    source.unlink()
+    for ep_idx, chunk_idx in enumerate([100, 101, 1000]):
+        path = dataset.root / f"meta/episodes/chunk-{chunk_idx}/file-000.parquet"
+        path.parent.mkdir()
+        row = metadata[metadata["episode_index"] == ep_idx].assign(**{"meta/episodes/chunk_index": chunk_idx})
+        row.to_parquet(path, index=False)
+
+    delta_timestamps = {"action": [0, 1 / DEFAULT_FPS]}
+    dataset = LeRobotDataset(
+        DUMMY_REPO_ID, root=dataset.root, episodes=episodes, delta_timestamps=delta_timestamps
+    )
+    assert dataset.meta.episodes["episode_index"][:] == [0, 1, 2]
+    assert [dataset[i]["action"].tolist() for i in range(len(dataset))] == [
+        [[ep_idx, frame_idx], [ep_idx, min(frame_idx + 1, length - 1)]]
+        for ep_idx, length in enumerate(lengths)
+        for frame_idx in range(length)
+    ]
 
 
 # ── Counts ───────────────────────────────────────────────────────────

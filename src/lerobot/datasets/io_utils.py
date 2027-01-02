@@ -42,6 +42,7 @@ from .utils import (
     INFO_PATH,
     STATS_PATH,
     DatasetInfo,
+    chunk_file_sort_key,
     serialize_dict,
 )
 
@@ -73,7 +74,8 @@ def load_nested_dataset(
         features: Optional features schema to ensure consistent loading of complex types like images
         episodes: Optional list of episode indices to filter. Uses PyArrow predicate pushdown for efficiency.
     """
-    paths = sorted(pq_dir.glob("*/*.parquet"))
+    # Rows are addressed by position, so files must be concatenated in chunk/file index order.
+    paths = sorted(pq_dir.glob("*/*.parquet"), key=chunk_file_sort_key)
     if len(paths) == 0:
         raise FileNotFoundError(f"Provided directory does not contain any parquet file: {pq_dir}")
 
