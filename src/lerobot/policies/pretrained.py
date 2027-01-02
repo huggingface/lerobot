@@ -415,18 +415,41 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         """Whether this policy implements Real-Time Chunking inference semantics."""
         return False
 
+    def _optional_chunk_image_features(self) -> set[str]:
+        """Name image slots the policy can reconstruct as masked padding."""
+        return set()
+
     def validate_chunk_input_features(self, features: tuple[FeatureSpec, ...]) -> None:
         """Validate canonical inputs before serving, with exact shapes by default.
 
         Policies that explicitly resize or mask missing inputs may override this
         contract. Such exceptions belong with the policy, never the transport.
+        Policy-declared padding-only image slots may be omitted.
         The negotiated wire schema still fixes every supplied feature's shape.
+
+        Args:
+            features (`tuple[FeatureSpec, ...]`):
+                Canonical observation features supplied by the deployment.
+
+        Raises:
+            ValueError: If a required feature is absent, an unknown feature is supplied, or a shape differs.
         """
         expected = self.config.input_features or {}
         supplied = {feature.name: feature for feature in features}
-        if supplied.keys() != expected.keys():
-            raise ValueError("Canonical feature names must exactly match policy input_features.")
+        optional_images = self._optional_chunk_image_features()
+        required = expected.keys() - optional_images
+        if not required <= supplied.keys() <= expected.keys():
+            missing = sorted(required - supplied.keys())
+            unexpected = sorted(supplied.keys() - expected.keys())
+            raise ValueError(
+                "Canonical feature names must match required policy input_features. "
+                f"Missing required: {missing}. Unexpected: {unexpected}."
+            )
+        if optional_images and not any(expected[name].type == FeatureType.VISUAL for name in supplied):
+            raise ValueError("Chunk inference requires at least one camera.")
         for name, policy_feature in expected.items():
+            if name not in supplied:
+                continue
             feature = supplied[name]
             if policy_feature.type == FeatureType.VISUAL:
                 shape = policy_feature.shape
