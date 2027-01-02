@@ -29,6 +29,26 @@ def test_non_finite_quaternion_rejected():
         Rotation(np.array([np.nan, 0.0, 0.0, 1.0]))
 
 
+@pytest.mark.parametrize("invalid", [[0.0, 0.0, 0.0, 0.0], [np.nan, 0.0, 0.0, 1.0], [np.inf, 0.0, 0.0, 1.0]])
+def test_batched_invalid_quaternion_rejected(invalid):
+    with pytest.raises(ValueError, match="non-zero finite"):
+        Rotation.quat_xyzw_to_matrix(np.array([[0.0, 0.0, 0.0, 1.0], invalid]))
+
+
+def test_invalid_quaternion_error_limits_sample():
+    quats = np.zeros((2, 3, 4))
+    quats[..., 0] = np.nan
+    quats[0, 0] = [0.0, 0.0, 0.0, 1.0]
+    with pytest.raises(ValueError, match="5 invalid") as exc:
+        Rotation.quat_xyzw_to_matrix(quats)
+    assert str(exc.value).count("nan") == 3
+
+
+def test_batched_non_finite_matrix_rejected():
+    with pytest.raises(ValueError, match="non-zero finite"):
+        Rotation.matrix_to_quat_xyzw(np.stack([np.eye(3), np.full((3, 3), np.nan)]))
+
+
 def test_wrong_shape_rejected():
     with pytest.raises(ValueError, match="shape"):
         Rotation(np.array([1.0, 0.0, 0.0]))
