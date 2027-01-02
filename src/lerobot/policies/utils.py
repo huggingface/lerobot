@@ -19,6 +19,7 @@ from collections import deque
 
 import torch
 from torch import nn
+from torch.overrides import TorchFunctionMode
 
 from lerobot.configs import FeatureType, PolicyFeature, PreTrainedConfig
 from lerobot.lerobot_types import PolicyAction, RobotAction, RobotObservation
@@ -95,6 +96,23 @@ def log_model_loading_keys(missing_keys: list[str], unexpected_keys: list[str]) 
         logging.warning(f"Missing key(s) when loading model: {missing_keys}")
     if unexpected_keys:
         logging.warning(f"Unexpected key(s) when loading model: {unexpected_keys}")
+
+
+class SkipRandomInit(TorchFunctionMode):
+    """Skips the random start of weights, for modules that are built inside and loaded next.
+
+    It acts only on its own thread, unlike Transformers' `no_init_weights`.
+    """
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        # By name: while Transformers initializes a model, its own functions replace those of torch.nn.init.
+        if func.__name__ in ("normal_", "uniform_", "kaiming_uniform_"):
+            weight = args[0] if args else kwargs["tensor"]
+            if isinstance(weight, nn.Parameter):
+                # A tensor method gives zeros: trunc_normal_ calls one and redraws what is out of range.
+                return weight.zero_() if args else weight
+        return func(*args, **kwargs)
 
 
 # TODO: remove once policies load their transformers sub-models with the transformers loader, which applies
