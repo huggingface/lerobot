@@ -103,6 +103,7 @@ class TDMPCPolicy(PreTrainedPolicy):
         # Previous mean obtained from the cross-entropy method (CEM) used during MPC. It is used to warm start
         # CEM for the next step.
         self._prev_mean: torch.Tensor | None = None
+        self._warm_start_steps = 1
 
     @torch.no_grad()
     def predict_action_chunk(self, batch: dict[str, Tensor]) -> Tensor:
@@ -159,6 +160,9 @@ class TDMPCPolicy(PreTrainedPolicy):
             else:
                 # Action queue is (n_action_steps, batch_size, action_dim), so we transpose the action.
                 self._queues[ACTION].extend(actions[: self.config.n_action_steps])
+        elif self.config.n_action_steps > 1:
+            # Count only additional plan positions served, not discarded actions or repeats.
+            self._warm_start_steps += 1
 
         action = self._queues[ACTION].popleft()
         return action
@@ -204,9 +208,10 @@ class TDMPCPolicy(PreTrainedPolicy):
         # algorithm.
         # The initial mean and standard deviation for the cross-entropy method (CEM).
         mean = torch.zeros(self.config.horizon, batch_size, action_dim, device=device)
-        # Maybe warm start CEM with the mean from the previous step.
+        # Align the unplayed suffix with the new horizon, leaving the tail at zero.
         if self._prev_mean is not None:
-            mean[:-1] = self._prev_mean[1:]
+            steps = self._warm_start_steps
+            mean[:-steps] = self._prev_mean[steps:]
         std = self.config.max_std * torch.ones_like(mean)
 
         for _ in range(self.config.cem_iterations):
@@ -252,6 +257,7 @@ class TDMPCPolicy(PreTrainedPolicy):
 
         # Keep track of the mean for warm-starting subsequent steps.
         self._prev_mean = mean
+        self._warm_start_steps = 1
 
         # Randomly select one of the elite actions from the last iteration of MPPI/CEM using the softmax
         # scores from the last iteration.
