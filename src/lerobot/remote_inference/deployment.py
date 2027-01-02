@@ -27,7 +27,7 @@ import torch
 from huggingface_hub import snapshot_download
 
 from lerobot.configs import PreTrainedConfig
-from lerobot.inference import ExecutionMode, ObservationSnapshot, PolicyRunner
+from lerobot.inference import ExecutionMode, ExecutionRecord, ObservationSnapshot, PolicyRunner
 from lerobot.policies import (
     PreTrainedPolicy,
     get_policy_class,
@@ -183,16 +183,26 @@ def load_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
     if execution_steps is not None and runner.capabilities.execution_steps != execution_steps:
         raise ValueError("Loaded policy does not honor the requested execution.n_action_steps slice")
     identity = artifact_identity(artifacts, _inference_identity(cfg, policy_cfg))
+    zeros: dict[str, np.ndarray] = {
+        feature.name: np.zeros(feature.shape, dtype=feature.dtype) for feature in cfg.features
+    }
+    caps = runner.capabilities
+    # A fully padded history: the shapes of a request at an episode's first tick.
+    record = ExecutionRecord(
+        caps.history,
+        interval=caps.action_interval,
+        action_padding_value=lambda: np.zeros(caps.action_feature.shape, dtype=np.float32),
+    )
+    record.observe(0.0, zeros)
     warmup = ObservationSnapshot(
-        {feature.name: np.zeros(feature.shape, dtype=feature.dtype) for feature in cfg.features},
-        0.0,
-        "warmup",
-        observation_id="warmup",
+        zeros, 0.0, "warmup", observation_id="warmup", history=record.sample(0.0) if record.active else None
     )
     try:
         for mode in runner.capabilities.modes:
             previous = None
             for _ in range(cfg.execution.warmup_calls):
+                if caps.complete_execution:
+                    runner.reset(full=True)  # each warmup call is an episode's first chunk
                 previous = runner.predict(
                     warmup,
                     mode=mode,

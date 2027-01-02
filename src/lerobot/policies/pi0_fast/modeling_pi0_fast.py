@@ -16,10 +16,9 @@
 
 import builtins
 import logging
-from collections import deque
 from copy import copy
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import torch
@@ -49,7 +48,10 @@ else:
     PiGemmaModel = None
     PaliGemmaForConditionalGenerationWithPiGemma = None
 
+from typing import Any
+
 from lerobot.configs import PreTrainedConfig
+from lerobot.lerobot_types import PolicyOutput
 from lerobot.utils.constants import (
     ACTION,
     ACTION_TOKEN_MASK,
@@ -62,10 +64,6 @@ from ..common.vla_utils import pad_vector, prepare_attention_masks_4d, resize_wi
 from ..pretrained import PreTrainedPolicy, T
 from ..rtc.modeling_rtc import RTCProcessor
 from .configuration_pi0_fast import PI0FastConfig
-
-
-class ActionSelectKwargs(TypedDict, total=False):
-    temperature: float | None
 
 
 class GemmaConfig:  # see openpi `gemma.py: Config`
@@ -967,13 +965,6 @@ class PI0FastPolicy(PreTrainedPolicy):
     def get_optim_params(self) -> dict:
         return self.parameters()
 
-    def reset(self):
-        """Reset internal state - called when environment resets."""
-        self._action_queue = deque(maxlen=self.config.n_action_steps)
-        self._queues = {
-            ACTION: deque(maxlen=self.config.n_action_steps),
-        }
-
     def init_rtc_processor(self):
         """Initialize RTC processor if RTC is enabled in config."""
         self.rtc_processor = None
@@ -986,9 +977,6 @@ class PI0FastPolicy(PreTrainedPolicy):
             model_value = getattr(self, "model", None)
             if model_value is not None:
                 model_value.rtc_processor = self.rtc_processor
-
-    def _rtc_enabled(self) -> bool:
-        return self.config.rtc_config is not None and self.config.rtc_config.enabled
 
     def _preprocess_images(self, batch: dict[str, Tensor]) -> tuple[list[Tensor], list[Tensor]]:
         """Preprocess images for the model.
@@ -1074,13 +1062,13 @@ class PI0FastPolicy(PreTrainedPolicy):
         return self._paligemma_tokenizer.vocab_size - 1 - self.config.fast_skip_tokens - tokens
 
     def decode_actions_with_fast(
-        self, token_ids: list[int], time_horizon: int, action_dim: int, relaxed_decoding: bool = True
+        self, token_ids: list[torch.Tensor], time_horizon: int, action_dim: int, relaxed_decoding: bool = True
     ) -> np.ndarray:
         """
         Decodes action token IDs back to continuous action values using the FAST tokenizer.
 
         Args:
-            token_ids: List of token IDs to decode.
+            token_ids: One vector of FAST token IDs per sample.
             time_horizon: The number of timesteps for actions.
             action_dim: The dimensionality of each action.
             relaxed_decoding: Whether to use relaxed decoding (allows partial sequences).
@@ -1188,12 +1176,12 @@ class PI0FastPolicy(PreTrainedPolicy):
 
             cleaned_tokens.append(token_seq)
 
-        # Convert token strings back to IDs
+        # BPE decoding and the inverse DCT run on the CPU.
         raw_action_tokens = [
             torch.tensor(
                 self._paligemma_tokenizer.convert_tokens_to_ids(token_seq),
                 dtype=torch.long,
-                device=tokens.device,
+                device="cpu",
             )
             for token_seq in cleaned_tokens
         ]
@@ -1218,24 +1206,7 @@ class PI0FastPolicy(PreTrainedPolicy):
         return actions_tensor
 
     @torch.no_grad()
-    def select_action(self, batch: dict[str, Tensor]) -> Tensor:
-        """Select a single action given environment observations."""
-        assert not self._rtc_enabled(), (
-            "RTC is not supported for select_action, use it with predict_action_chunk"
-        )
-
-        self.eval()
-
-        # Action queue logic for n_action_steps > 1
-        if len(self._action_queue) == 0:
-            actions = self.predict_action_chunk(batch)[:, : self.config.n_action_steps]
-            # Transpose to get shape (n_action_steps, batch_size, action_dim)
-            self._action_queue.extend(actions.transpose(0, 1))
-
-        return self._action_queue.popleft()
-
-    @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]) -> Tensor:
+    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
         """Predict a chunk of actions given environment observations."""
         self.eval()
         # Prepare inputs
@@ -1269,8 +1240,8 @@ class PI0FastPolicy(PreTrainedPolicy):
                 temperature=temperature,
             )
 
-        # Detokenize action tokens to continuous actions
-        action_horizon = self.config.n_action_steps
+        # The inverse DCT needs the full training horizon, even for shorter playback.
+        action_horizon = self.config.chunk_size
         if self.config.output_features is None:
             raise ValueError("output_features must be set (validate_features) before predicting actions")
         action_dim = self.config.output_features[ACTION].shape[0]
@@ -1279,7 +1250,7 @@ class PI0FastPolicy(PreTrainedPolicy):
             action_tokens, action_horizon=action_horizon, action_dim=action_dim
         )
 
-        return continuous_actions
+        return PolicyOutput(action=continuous_actions)
 
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
         """Run the batch through the model and compute the loss for training."""
