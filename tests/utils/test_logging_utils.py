@@ -14,8 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
+
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 import lerobot.utils.logging_utils as logging_utils
 from lerobot.utils.logging_utils import AverageMeter, MetricsTracker
@@ -313,3 +317,91 @@ def test_local_meter_keeps_value_when_peer_reports_same_policy_key(monkeypatch):
     tracker.reduce_across_ranks()
     assert tracker.local.avg == 1.0
     assert tracker.peer_only.avg == 7.0
+
+
+def test_metrics_tracker_reduce_across_ranks_mean_and_gloo_device(monkeypatch):
+    calls: list[tuple[torch.device, object, list[float]]] = []
+
+    def fake_all_reduce(tensor, op):
+        calls.append((tensor.device, op, tensor.tolist()))
+        # Simulate two ranks: rank 0 had tensor values, rank 1 had [3.0] for mean and [5.0] for sum.
+        if op == dist.ReduceOp.SUM:
+            tensor.add_(torch.tensor([3.0], dtype=tensor.dtype, device=tensor.device))
+        elif op == dist.ReduceOp.MAX:
+            tensor.fill_(9.0)
+
+    monkeypatch.setattr(logging_utils.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(logging_utils.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(logging_utils.dist, "get_backend", lambda: "gloo")
+    monkeypatch.setattr(logging_utils.dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(logging_utils.dist, "all_gather_object", lambda out, local: None)
+    monkeypatch.setattr(logging_utils.torch.cuda, "is_available", lambda: True)
+
+    metrics = {
+        "loss": AverageMeter("loss", reduction="mean"),
+        "steps_done": AverageMeter("steps_done", reduction="sum"),
+        "update_s": AverageMeter("update_s", reduction="max"),
+    }
+    tracker = MetricsTracker(batch_size=32, num_frames=1000, num_episodes=50, metrics=metrics)
+    tracker.loss = 1.0
+    tracker.steps_done = 2.0
+    tracker.update_s = 0.4
+    tracker.reduce_across_ranks()
+
+    assert all(device.type == "cpu" for device, _, _ in calls)
+    assert all(op != dist.ReduceOp.AVG for _, op, _ in calls)
+    assert tracker.loss.avg == pytest.approx(2.0)  # (1.0 + 3.0) / 2
+    assert tracker.loss.sum / tracker.loss.count == pytest.approx(2.0)
+    assert tracker.steps_done.avg == pytest.approx(5.0)  # 2.0 + 3.0
+    assert tracker.update_s.avg == pytest.approx(9.0)
+
+
+@pytest.mark.parametrize(
+    ("backend", "cuda_available", "expected_type"),
+    [
+        ("gloo", True, "cpu"),
+        ("gloo", False, "cpu"),
+        ("nccl", True, "cuda"),
+        ("cpu:gloo,cuda:nccl", True, "cuda"),
+    ],
+)
+def test_reduce_device_follows_backend(monkeypatch, backend, cuda_available, expected_type):
+    monkeypatch.setattr(logging_utils.dist, "get_backend", lambda: backend)
+    monkeypatch.setattr(logging_utils.torch.cuda, "is_available", lambda: cuda_available)
+    monkeypatch.setattr(logging_utils.torch.cuda, "current_device", lambda: 0)
+
+    assert logging_utils._reduce_device().type == expected_type
+
+
+def _gloo_reduce_worker(rank: int, world_size: int, store_path: str) -> None:
+    store = dist.FileStore(store_path, world_size)
+    dist.init_process_group(backend="gloo", store=store, rank=rank, world_size=world_size)
+    try:
+        metrics = {
+            "loss": AverageMeter("loss", reduction="mean"),
+            "tokens": AverageMeter("tokens", reduction="sum"),
+            "step_s": AverageMeter("step_s", reduction="max"),
+            "local_only": AverageMeter("local_only", reduction="none"),
+        }
+        tracker = MetricsTracker(batch_size=4, num_frames=16, num_episodes=2, metrics=metrics)
+        tracker.loss = 1.0 if rank == 0 else 3.0
+        tracker.tokens = 10.0 if rank == 0 else 20.0
+        tracker.step_s = 0.2 if rank == 0 else 0.8
+        tracker.local_only = float(rank + 1)
+
+        tracker.reduce_across_ranks()
+
+        assert tracker.loss.avg == pytest.approx(2.0)
+        assert tracker.loss.sum / tracker.loss.count == pytest.approx(2.0)
+        assert tracker.tokens.avg == pytest.approx(30.0)
+        assert tracker.step_s.avg == pytest.approx(0.8)
+        assert tracker.local_only.avg == pytest.approx(float(rank + 1))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_metrics_tracker_reduce_across_ranks_gloo_multiprocess(tmp_path: Path):
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("Gloo distributed backend is not available")
+    store_path = str(tmp_path / "filestore")
+    mp.spawn(_gloo_reduce_worker, args=(2, store_path), nprocs=2, join=True)
