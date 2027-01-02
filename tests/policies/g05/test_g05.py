@@ -673,6 +673,13 @@ def test_stepwise_quantiles_constant_dimension_are_finite_and_serializable(tmp_p
     stepwise_postprocessor.reset()
     torch.testing.assert_close(stepwise_postprocessor(normalized_action), torch.ones(1, 7))
 
+    # Unbatched 1D single action (D,) must advance stepwise stats rather than raising IndexError
+    stepwise_postprocessor.reset()
+    normalized_action_1d = torch.zeros(config.policy_action_dim)
+    torch.testing.assert_close(stepwise_postprocessor(normalized_action_1d), torch.ones(7))
+    torch.testing.assert_close(stepwise_postprocessor(normalized_action_1d), torch.full((7,), 2.0))
+    torch.testing.assert_close(stepwise_postprocessor(normalized_action_1d), torch.ones(7))
+
     preprocessor.save_pretrained(tmp_path)
     loaded = PolicyProcessorPipeline.from_pretrained(
         tmp_path, config_filename=f"{POLICY_PREPROCESSOR_DEFAULT_NAME}.json"
