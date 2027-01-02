@@ -19,7 +19,7 @@ import json
 import draccus
 import pytest
 
-from lerobot.configs.parallelism import ContextParallelConfig, ParallelismConfig
+from lerobot.configs.parallelism import ContextParallelConfig, ParallelismConfig, world_size_from_env
 
 
 class TestResolve:
@@ -75,12 +75,46 @@ class TestResolve:
         with pytest.raises(ValueError, match="not implemented"):
             cfg.resolve(8)
 
+    @pytest.mark.parametrize("bad_world_size", [0, -1, -4, False, True])
+    def test_resolve_rejects_non_positive_world_size_without_mutation(self, bad_world_size):
+        cfg = ParallelismConfig()
+        with pytest.raises(ValueError, match="world_size"):
+            cfg.resolve(bad_world_size)
+        assert (cfg.dp_replicate, cfg.dp_shard) == (1, 1)
+
+    def test_resolve_failure_leaves_config_unmutated(self):
+        cfg = ParallelismConfig(dp_replicate=2, dp_shard=-1)
+        with pytest.raises(ValueError, match="not divisible"):
+            cfg.resolve(5)
+        assert (cfg.dp_replicate, cfg.dp_shard) == (2, -1)
+
+        cfg_explicit = ParallelismConfig(dp_replicate=4, dp_shard=1)
+        with pytest.raises(ValueError, match="WORLD_SIZE=8"):
+            cfg_explicit.resolve(8)
+        assert (cfg_explicit.dp_replicate, cfg_explicit.dp_shard) == (4, 1)
+
 
 class TestFieldValidation:
-    @pytest.mark.parametrize("kwargs", [{"dp_replicate": 0}, {"dp_shard": 0}, {"dp_shard": -2}])
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"dp_replicate": 0},
+            {"dp_shard": 0},
+            {"dp_shard": -2},
+            {"dp_replicate": True},
+            {"dp_shard": True},
+            {"cfg_parallel": True},
+        ],
+    )
     def test_bad_dp_degrees(self, kwargs):
         with pytest.raises(ValueError):
             ParallelismConfig(**kwargs)
+
+    @pytest.mark.parametrize("bad_val", ["0", "-2"])
+    def test_world_size_from_env_rejects_non_positive(self, monkeypatch, bad_val):
+        monkeypatch.setenv("WORLD_SIZE", bad_val)
+        with pytest.raises(ValueError, match="WORLD_SIZE"):
+            world_size_from_env()
 
     def test_cfg_parallel_capped_at_two(self):
         ParallelismConfig(cfg_parallel=2)  # reserved but representable

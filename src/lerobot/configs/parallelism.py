@@ -57,7 +57,14 @@ class ContextParallelConfig:
         Raises:
             ValueError: If ``ring_degree`` or ``ulysses_degree`` is < 1.
         """
-        if self.ring_degree < 1 or self.ulysses_degree < 1:
+        if (
+            isinstance(self.ring_degree, bool)
+            or not isinstance(self.ring_degree, int)
+            or isinstance(self.ulysses_degree, bool)
+            or not isinstance(self.ulysses_degree, int)
+            or self.ring_degree < 1
+            or self.ulysses_degree < 1
+        ):
             raise ValueError(
                 f"Context-parallel degrees must be >= 1, got ring_degree={self.ring_degree}, "
                 f"ulysses_degree={self.ulysses_degree}."
@@ -102,11 +109,23 @@ class ParallelismConfig:
             ValueError: If ``dp_replicate`` is < 1, ``dp_shard`` is neither >= 1 nor the
                 ``-1`` infer sentinel, or ``cfg_parallel`` is not 1 or 2.
         """
-        if self.dp_replicate < 1:
+        if (
+            isinstance(self.dp_replicate, bool)
+            or not isinstance(self.dp_replicate, int)
+            or self.dp_replicate < 1
+        ):
             raise ValueError(f"dp_replicate must be >= 1, got {self.dp_replicate}.")
-        if self.dp_shard < 1 and self.dp_shard != -1:
+        if (
+            isinstance(self.dp_shard, bool)
+            or not isinstance(self.dp_shard, int)
+            or (self.dp_shard < 1 and self.dp_shard != -1)
+        ):
             raise ValueError(f"dp_shard must be >= 1, or -1 to infer, got {self.dp_shard}.")
-        if self.cfg_parallel not in (1, 2):
+        if (
+            isinstance(self.cfg_parallel, bool)
+            or not isinstance(self.cfg_parallel, int)
+            or self.cfg_parallel not in (1, 2)
+        ):
             raise ValueError(f"cfg_parallel must be 1 or 2, got {self.cfg_parallel}.")
 
     @property
@@ -155,30 +174,36 @@ class ParallelismConfig:
                 divisible by ``dp_replicate * cp``, or if the resolved degrees do not multiply
                 to ``world_size``.
         """
+        if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size < 1:
+            raise ValueError(f"world_size must be a positive int, got {world_size}.")
         if self.cp_size > 1:
             raise ValueError(
                 "Context parallelism is not implemented yet: ring_degree and ulysses_degree "
                 "must be 1. The fields are reserved for the CP engine round."
             )
+        resolved_dp_replicate = self.dp_replicate
+        resolved_dp_shard = self.dp_shard
         if self.is_sharded:
-            if self.dp_shard == -1:
-                self.dp_shard, remainder = divmod(world_size, self.dp_replicate * self.cp_size)
-                if remainder or self.dp_shard < 1:
+            if resolved_dp_shard == -1:
+                resolved_dp_shard, remainder = divmod(world_size, resolved_dp_replicate * self.cp_size)
+                if remainder or resolved_dp_shard < 1:
                     raise ValueError(
                         f"Cannot infer dp_shard: world_size={world_size} is not divisible by "
-                        f"dp_replicate={self.dp_replicate} * cp={self.cp_size}."
+                        f"dp_replicate={resolved_dp_replicate} * cp={self.cp_size}."
                     )
-        elif self.dp_replicate == 1:
+        elif resolved_dp_replicate == 1:
             # Untouched config on a multi-process launch: fill the DDP degradation.
-            self.dp_replicate = world_size
-        total = self.dp_replicate * self.dp_shard * self.cp_size
+            resolved_dp_replicate = world_size
+        total = resolved_dp_replicate * resolved_dp_shard * self.cp_size
         if total != world_size:
             raise ValueError(
                 f"Parallelism degrees do not multiply to the world size: dp_replicate="
-                f"{self.dp_replicate} * dp_shard={self.dp_shard} * ring="
+                f"{resolved_dp_replicate} * dp_shard={resolved_dp_shard} * ring="
                 f"{self.context_parallel.ring_degree} * ulysses="
                 f"{self.context_parallel.ulysses_degree} = {total} != WORLD_SIZE={world_size}."
             )
+        self.dp_replicate = resolved_dp_replicate
+        self.dp_shard = resolved_dp_shard
 
 
 def world_size_from_env() -> int:
@@ -187,4 +212,7 @@ def world_size_from_env() -> int:
     Returns:
         int: The ``WORLD_SIZE`` environment variable, or 1 when unset.
     """
-    return int(os.environ.get("WORLD_SIZE", "1"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size < 1:
+        raise ValueError(f"WORLD_SIZE must be a positive int, got {world_size}.")
+    return world_size
