@@ -888,6 +888,100 @@ def test_safe_push_to_hub():
 
 
 # ---------------------------------------------------------------------------
+# Teardown order of the recording strategies
+# ---------------------------------------------------------------------------
+
+_RECORDING_STRATEGIES = ["episodic", "dagger", "sentry", "highlight"]
+
+
+def _make_teardown_strategy(kind: str, calls: list[str]):
+    """A recording strategy, after a session, whose engine, devices and dataset log into *calls*."""
+    from lerobot.rollout import (
+        DAggerStrategyConfig,
+        EpisodicStrategyConfig,
+        HighlightStrategyConfig,
+        SentryStrategyConfig,
+    )
+    from lerobot.rollout.strategies import create_strategy
+
+    config = {
+        "episodic": EpisodicStrategyConfig,
+        "dagger": DAggerStrategyConfig,
+        "sentry": SentryStrategyConfig,
+        "highlight": HighlightStrategyConfig,
+    }[kind]()
+    strategy = create_strategy(config)
+
+    def logs(name: str) -> MagicMock:
+        return MagicMock(side_effect=lambda *args, **kwargs: calls.append(name))
+
+    engine = MagicMock(failed=False, stop=logs("engine.stop"))
+    robot = MagicMock(is_connected=True, disconnect=logs("robot.disconnect"))
+    teleop = MagicMock(is_connected=True, disconnect=logs("teleop.disconnect"))
+    dataset = MagicMock(
+        num_episodes=1, finalize=logs("dataset.finalize"), push_to_hub=logs("dataset.push_to_hub")
+    )
+    cfg = SimpleNamespace(
+        play_sounds=False,
+        return_to_initial_position=True,
+        dataset=SimpleNamespace(push_to_hub=True, tags=None, private=False),
+    )
+    ctx = SimpleNamespace(
+        runtime=SimpleNamespace(cfg=cfg),
+        hardware=SimpleNamespace(
+            robot_wrapper=MagicMock(inner=robot, hardware_failure=None),
+            teleop=teleop,
+            initial_position=None,
+        ),
+        data=SimpleNamespace(dataset=dataset),
+    )
+    strategy._engine = engine
+    if hasattr(strategy, "_needs_push"):
+        strategy._needs_push.set()  # episodes were saved since the last background push
+    return strategy, ctx
+
+
+@pytest.mark.parametrize("kind", _RECORDING_STRATEGIES)
+def test_recording_strategy_releases_hardware_before_closing_the_dataset(kind):
+    calls: list[str] = []
+    strategy, ctx = _make_teardown_strategy(kind, calls)
+
+    strategy.teardown(ctx)
+
+    assert calls == [
+        "engine.stop",
+        "robot.disconnect",
+        "teleop.disconnect",
+        "dataset.finalize",
+        "dataset.push_to_hub",
+    ]
+
+
+@pytest.mark.parametrize("kind", _RECORDING_STRATEGIES)
+def test_recording_strategy_releases_hardware_when_the_upload_fails(kind):
+    calls: list[str] = []
+    strategy, ctx = _make_teardown_strategy(kind, calls)
+    ctx.data.dataset.push_to_hub.side_effect = ConnectionError("hub unreachable")
+
+    with pytest.raises(ConnectionError, match="hub unreachable"):
+        strategy.teardown(ctx)
+
+    assert calls == ["engine.stop", "robot.disconnect", "teleop.disconnect", "dataset.finalize"]
+
+
+@pytest.mark.parametrize("kind", _RECORDING_STRATEGIES)
+def test_recording_strategy_closes_the_dataset_when_the_robot_fails_to_disconnect(kind):
+    calls: list[str] = []
+    strategy, ctx = _make_teardown_strategy(kind, calls)
+    ctx.hardware.robot_wrapper.inner.disconnect.side_effect = OSError("motor bus not responding")
+
+    with pytest.raises(OSError, match="motor bus not responding"):
+        strategy.teardown(ctx)
+
+    assert calls == ["engine.stop", "teleop.disconnect", "dataset.finalize", "dataset.push_to_hub"]
+
+
+# ---------------------------------------------------------------------------
 # DAgger state machine
 # ---------------------------------------------------------------------------
 

@@ -210,7 +210,7 @@ class HighlightStrategy(RolloutStrategy):
                         dataset.save_episode()
 
     def teardown(self, ctx: RolloutContext) -> None:
-        """Stop listeners, finalise the dataset, and disconnect hardware."""
+        """Stop listeners, disconnect hardware, then finalise the dataset and push it."""
         play_sounds = ctx.runtime.cfg.play_sounds
         logger.info("Stopping highlight recording")
         log_say("Stopping highlight recording", play_sounds)
@@ -219,6 +219,12 @@ class HighlightStrategy(RolloutStrategy):
             logger.info("Stopping keyboard listener")
             self._listener.stop()
 
+        self._shut_down(ctx, lambda: self._close_dataset(ctx))
+        logger.info("Highlight strategy teardown complete")
+
+    def _close_dataset(self, ctx: RolloutContext) -> None:
+        """Wait for pending pushes, finalise the dataset, and push it when asked to."""
+        play_sounds = ctx.runtime.cfg.play_sounds
         if self._push_executor is not None:
             logger.info("Shutting down push executor (waiting for pending pushes)...")
             self._push_executor.shutdown(wait=True)
@@ -236,12 +242,6 @@ class HighlightStrategy(RolloutStrategy):
                 ):
                     logger.info("Dataset uploaded to hub")
                     log_say("Dataset uploaded to hub", play_sounds)
-
-        self._teardown_hardware(
-            ctx.hardware,
-            return_to_initial_position=ctx.runtime.cfg.return_to_initial_position,
-        )
-        logger.info("Highlight strategy teardown complete")
 
     def _setup_keyboard(self, shutdown_event: ThreadingEvent) -> None:
         """Set up a keyboard listener for the save and push keys.

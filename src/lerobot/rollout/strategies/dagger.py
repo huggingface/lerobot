@@ -308,7 +308,7 @@ class DAggerStrategy(RolloutStrategy):
             self._run_corrections_only(ctx)
 
     def teardown(self, ctx: RolloutContext) -> None:
-        """Stop listeners, finalise the dataset, and disconnect hardware."""
+        """Stop listeners, disconnect hardware, then finalise the dataset and push it."""
         play_sounds = ctx.runtime.cfg.play_sounds
         logger.info("Stopping DAgger recording")
         log_say("Stopping DAgger recording", play_sounds)
@@ -317,6 +317,12 @@ class DAggerStrategy(RolloutStrategy):
             logger.info("Stopping keyboard listener")
             self._listener.stop()
 
+        self._shut_down(ctx, lambda: self._close_dataset(ctx))
+        logger.info("DAgger strategy teardown complete")
+
+    def _close_dataset(self, ctx: RolloutContext) -> None:
+        """Wait for pending pushes, finalise the dataset, and push it when it has unpushed episodes."""
+        play_sounds = ctx.runtime.cfg.play_sounds
         # Flush any queued/running push cleanly
         if self._push_executor is not None:
             logger.info("Shutting down push executor (waiting for pending pushes)...")
@@ -335,12 +341,6 @@ class DAggerStrategy(RolloutStrategy):
                 ):
                     logger.info("Dataset uploaded to hub")
                     log_say("Dataset uploaded to hub", play_sounds)
-
-        self._teardown_hardware(
-            ctx.hardware,
-            return_to_initial_position=ctx.runtime.cfg.return_to_initial_position,
-        )
-        logger.info("DAgger strategy teardown complete")
 
     # ------------------------------------------------------------------
     # Continuous recording mode (record_autonomous=True)

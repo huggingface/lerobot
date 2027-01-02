@@ -345,14 +345,22 @@ class EpisodicStrategy(RolloutStrategy):
             timestamp = time.perf_counter() - start_t
 
     def teardown(self, ctx: RolloutContext) -> None:
-        """Finalise dataset, stop listener, push to hub, and disconnect hardware."""
-        cfg = ctx.runtime.cfg
-        play_sounds = cfg.play_sounds
+        """Stop the listener, disconnect the hardware, then finalise the dataset and push it to the hub."""
+        play_sounds = ctx.runtime.cfg.play_sounds
 
         log_say("Stop recording", play_sounds, blocking=True)
 
         if self._listener is not None:
             self._listener.stop()
+
+        self._shut_down(ctx, lambda: self._close_dataset(ctx))
+        log_say("Exiting", play_sounds)
+        logger.info("Episodic strategy teardown complete")
+
+    def _close_dataset(self, ctx: RolloutContext) -> None:
+        """Finalise the dataset and push it to the hub when asked to."""
+        cfg = ctx.runtime.cfg
+        play_sounds = cfg.play_sounds
 
         if ctx.data.dataset is not None:
             logger.info("Finalizing dataset...")
@@ -370,10 +378,3 @@ class EpisodicStrategy(RolloutStrategy):
         ):
             logger.info("Dataset uploaded to hub")
             log_say("Dataset uploaded to hub", play_sounds)
-
-        self._teardown_hardware(
-            ctx.hardware,
-            return_to_initial_position=cfg.return_to_initial_position,
-        )
-        log_say("Exiting", play_sounds)
-        logger.info("Episodic strategy teardown complete")

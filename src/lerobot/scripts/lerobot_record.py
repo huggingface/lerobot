@@ -556,28 +556,45 @@ def record(
 
         log_say("Stop recording", cfg.play_sounds, blocking=True)
 
-        if dataset:
-            dataset.finalize()
-
-        if robot.is_connected:
-            robot.disconnect()
-        if teleop is not None and teleop.is_connected:
-            teleop.disconnect()
-
         if listener is not None:
             listener.stop()
 
-        if cfg.display_data:
-            shutdown_visualization(cfg.display_mode)
-
-        if cfg.dataset.push_to_hub:
-            if dataset and dataset.num_episodes > 0:
-                dataset.push_to_hub(tags=cfg.dataset.tags, private=cfg.dataset.private)
-            else:
-                logging.warning("No episodes saved — skipping push to hub")
+        # The hardware goes first: the upload can take minutes or fail on the network, and the
+        # robot must not wait for it powered. The dataset is still finalized and pushed when a
+        # device fails to disconnect.
+        try:
+            _disconnect_devices(robot, teleop)
+        finally:
+            try:
+                if dataset is not None:
+                    _close_dataset(dataset, cfg.dataset)
+            finally:
+                if cfg.display_data:
+                    shutdown_visualization(cfg.display_mode)
 
         log_say("Exiting", cfg.play_sounds)
     return dataset
+
+
+def _disconnect_devices(robot: Robot, teleop: Teleoperator | None) -> None:
+    """Disconnect the robot, then the teleoperator, even if the robot fails to disconnect."""
+    try:
+        if robot.is_connected:
+            robot.disconnect()
+    finally:
+        if teleop is not None and teleop.is_connected:
+            teleop.disconnect()
+
+
+def _close_dataset(dataset: LeRobotDataset, cfg: DatasetRecordConfig) -> None:
+    """Finalize the dataset, then push it to the hub when asked to and it has episodes."""
+    dataset.finalize()
+    if not cfg.push_to_hub:
+        return
+    if dataset.num_episodes > 0:
+        dataset.push_to_hub(tags=cfg.tags, private=cfg.private)
+    else:
+        logging.warning("No episodes saved — skipping push to hub")
 
 
 def main():

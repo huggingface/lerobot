@@ -232,8 +232,8 @@ class PatrolStrategy(RolloutStrategy):
         ...  # the paced control loop: see the contract on RolloutStrategy.run
 
     def teardown(self, ctx: RolloutContext) -> None:
-        ctx.data.dataset.finalize()
-        self._teardown_hardware(ctx.hardware, ctx.runtime.cfg.return_to_initial_position)
+        # Releases the hardware, then finalizes the dataset, even if the release failed.
+        self._shut_down(ctx, ctx.data.dataset.finalize)
 ```
 
 The config declares what the engine arranges on the strategy's behalf, so nothing in LeRobot needs to know its type:
@@ -531,6 +531,18 @@ strategy.teardown(ctx)  # teardown stays with the caller
 ```
 
 `RolloutController` requires the context's shutdown event to be a `LinkedEvent`, built as above: the controller ends run segments through its local flag, while your `parent` event still forces a full shutdown. Set `play_sounds=False` unless you want the vocal announcements.
+
+---
+
+## Shutdown
+
+However a session ends (`ESC`, `Ctrl-C`, `--duration` or a fault), every strategy shuts down in the same order:
+
+1. Stop the keyboard listener and the inference engine.
+2. Return the robot to its initial position (`--return_to_initial_position`, on by default), then disconnect the robot and the teleoperator.
+3. Finalize the dataset, then push it to the Hub.
+
+The hardware goes first because the upload can take minutes and can fail on the network: the robot doesn't wait for it powered and holding its last pose, and a failed upload can't leave it connected. Step 3 still runs when a device fails to disconnect, so that error doesn't skip the upload. `lerobot-record` shuts down in the same order.
 
 ---
 

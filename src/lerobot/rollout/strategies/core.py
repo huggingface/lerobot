@@ -333,6 +333,26 @@ class RolloutStrategy(abc.ABC):
                     logger.info("Disconnecting teleoperator...")
                     teleop.disconnect()
 
+    def _shut_down(self, ctx: RolloutContext, close_dataset: Callable[[], None]) -> None:
+        """Release the hardware, then close the dataset, even if releasing the hardware failed.
+
+        The hardware goes first. The upload can take minutes or fail on the network, and the
+        robot must not wait for it powered, holding its last pose with the inference engine
+        still running, nor stay connected because it failed. Closing the dataset still runs
+        when the release raises, so a hardware error at shutdown doesn't skip the upload.
+
+        Args:
+            ctx: The rollout context whose hardware is released.
+            close_dataset: Finalizes the dataset and pushes it, if the strategy pushes.
+        """
+        try:
+            self._teardown_hardware(
+                ctx.hardware,
+                return_to_initial_position=ctx.runtime.cfg.return_to_initial_position,
+            )
+        finally:
+            close_dataset()
+
     @staticmethod
     def return_to_initial_position(hw: HardwareContext, duration_s: float = 3.0, fps: int = 50) -> bool:
         """Smoothly interpolate the robot back to its initial position.
@@ -417,7 +437,11 @@ class RolloutStrategy(abc.ABC):
 
     @abc.abstractmethod
     def teardown(self, ctx: RolloutContext) -> None:
-        """Cleanup: finalize dataset, stop threads, disconnect hardware."""
+        """Cleanup: stop threads, release the hardware, then finalize the dataset.
+
+        A strategy that records goes through :meth:`_shut_down`, which releases the hardware
+        before closing the dataset and closes the dataset even if the release fails.
+        """
 
 
 # ---------------------------------------------------------------------------

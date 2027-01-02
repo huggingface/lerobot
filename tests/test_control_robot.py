@@ -151,6 +151,80 @@ def test_record_and_resume(tmp_path):
     assert dataset.meta.total_tasks == 1
 
 
+def _one_episode_record_cfg(root, push_to_hub: bool = False) -> RecordConfig:
+    return RecordConfig(
+        robot=MockRobotConfig(),
+        dataset=DatasetRecordConfig(
+            repo_id=DUMMY_REPO_ID,
+            single_task="Dummy task",
+            root=root,
+            num_episodes=1,
+            episode_time_s=0.1,
+            reset_time_s=0,
+            push_to_hub=push_to_hub,
+        ),
+        teleop=MockTeleopConfig(),
+        play_sounds=False,
+    )
+
+
+def _log_calls(monkeypatch, calls: list[str], owner: type, method: str, name: str) -> None:
+    """Make ``owner.method`` append *name* to *calls*, then run as before."""
+    original = getattr(owner, method)
+
+    def logged(self, *args, **kwargs):
+        calls.append(name)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(owner, method, logged)
+
+
+def test_record_disconnects_the_devices_before_uploading(tmp_path, monkeypatch):
+    from lerobot.datasets import LeRobotDataset
+    from tests.mocks.mock_robot import MockRobot
+    from tests.mocks.mock_teleop import MockTeleop
+
+    calls: list[str] = []
+    _log_calls(monkeypatch, calls, MockRobot, "disconnect", "robot.disconnect")
+    _log_calls(monkeypatch, calls, MockTeleop, "disconnect", "teleop.disconnect")
+    monkeypatch.setattr(
+        LeRobotDataset, "push_to_hub", lambda self, **kwargs: calls.append("dataset.push_to_hub")
+    )
+
+    record(_one_episode_record_cfg(tmp_path / "record", push_to_hub=True))
+
+    assert calls == ["robot.disconnect", "teleop.disconnect", "dataset.push_to_hub"]
+
+
+def test_record_releases_the_teleop_and_uploads_when_the_robot_fails_to_disconnect(tmp_path, monkeypatch):
+    from lerobot.datasets import LeRobotDataset
+    from tests.mocks.mock_robot import MockRobot
+    from tests.mocks.mock_teleop import MockTeleop
+
+    def failing_disconnect(self):
+        raise OSError("motor bus not responding")
+
+    monkeypatch.setattr(MockRobot, "disconnect", failing_disconnect)
+    calls: list[str] = []
+    _log_calls(monkeypatch, calls, MockTeleop, "disconnect", "teleop.disconnect")
+    monkeypatch.setattr(
+        LeRobotDataset, "push_to_hub", lambda self, **kwargs: calls.append("dataset.push_to_hub")
+    )
+
+    with pytest.raises(OSError, match="motor bus not responding"):
+        record(_one_episode_record_cfg(tmp_path / "record", push_to_hub=True))
+
+    assert calls == ["teleop.disconnect", "dataset.push_to_hub"]
+    # The dataset on disk is complete: it loads back with its episode.
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version", return_value="v3.0"),
+        patch("lerobot.datasets.dataset_metadata.snapshot_download", return_value=str(tmp_path / "record")),
+    ):
+        dataset = LeRobotDataset(DUMMY_REPO_ID, root=tmp_path / "record")
+    assert dataset.meta.total_episodes == dataset.num_episodes == 1
+    assert dataset.num_frames == 3
+
+
 def test_record_and_replay(tmp_path, cadence_log):
     robot_cfg = MockRobotConfig()
     teleop_cfg = MockTeleopConfig()

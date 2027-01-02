@@ -407,10 +407,13 @@ def record_grab(cfg: OmxRecordGrabConfig) -> LeRobotDataset:
                 logger.info(f"Episode {episode_idx + 1} saved.")
 
     finally:
-        if dataset:
-            dataset.finalize()
-        if robot.is_connected:
-            robot.disconnect()
+        # Release the robot first, and finalize the dataset even if the disconnect fails.
+        try:
+            if robot.is_connected:
+                robot.disconnect()
+        finally:
+            if dataset:
+                dataset.finalize()
 
     if cfg.dataset.push_to_hub and dataset and dataset.num_episodes > 0:
         dataset.push_to_hub(tags=cfg.dataset.tags, private=cfg.dataset.private)
