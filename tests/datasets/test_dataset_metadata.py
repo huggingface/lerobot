@@ -23,6 +23,8 @@ import pytest
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
+import pyarrow.parquet as pq
+
 import lerobot.datasets.dataset_metadata as dataset_metadata_module
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.feature_utils import create_empty_dataset_info
@@ -414,6 +416,104 @@ def test_save_episode_updates_stats(tmp_path):
     # Stats should contain at least the user-defined feature keys
     for key in SIMPLE_FEATURES:
         assert key in meta.stats
+
+
+def _save_episodes_for_rollover(
+    root: Path,
+    n_episodes: int,
+    episode_length: int,
+    *,
+    metadata_buffer_size: int = 1,
+    data_files_size_in_mb: int = 1,
+) -> list[int]:
+    """Create metadata, save episodes, finalize, and return each episode's file index."""
+    meta = LeRobotDatasetMetadata.create(
+        repo_id=f"test/{root.name}",
+        fps=DEFAULT_FPS,
+        features=SIMPLE_FEATURES,
+        root=root,
+        use_videos=False,
+        metadata_buffer_size=metadata_buffer_size,
+        data_files_size_in_mb=data_files_size_in_mb,
+    )
+    meta.save_episode_tasks(["Task 1"])
+    stats = _make_dummy_stats(meta.features)
+
+    file_indices = []
+    for ep_idx in range(n_episodes):
+        meta.save_episode(
+            episode_index=ep_idx,
+            episode_length=episode_length,
+            episode_tasks=["Task 1"],
+            episode_stats=stats,
+            episode_metadata={},
+        )
+        file_indices.append(meta.latest_episode["meta/episodes/file_index"][0])
+    meta.finalize()
+    return file_indices
+
+
+def test_episodes_metadata_no_premature_rollover_real_parquet(tmp_path):
+    """Real episodes parquet files must not roll over early due to episode_length."""
+    root = tmp_path / "meta_rollover_real"
+    file_indices = _save_episodes_for_rollover(
+        root, n_episodes=5, episode_length=3000, metadata_buffer_size=1, data_files_size_in_mb=1
+    )
+
+    parquet_files = sorted((root / "meta" / "episodes").rglob("*.parquet"))
+    assert file_indices == [0, 0, 0, 0, 0]
+    assert len(parquet_files) == 1
+
+
+@pytest.mark.parametrize(
+    "reported_file_size_mb, expected_file_indices",
+    [
+        # Constant reported file size of 0.1 MB (1 row => 0.1 MB/row) stays below 1 MB: all stay in file 0.
+        (0.1, [0, 0, 0, 0, 0, 0]),
+        # Constant reported file size of 0.6 MB (1 row => 0.6 MB/row) leaves no room for a second row.
+        (0.6, [0, 1, 2, 3, 4, 5]),
+    ],
+)
+def test_episodes_metadata_rollover_at_size_limit(
+    tmp_path, monkeypatch, reported_file_size_mb, expected_file_indices
+):
+    """Rollover must estimate per row in the current shard (and reset on writer close)."""
+    monkeypatch.setattr(dataset_metadata_module, "get_file_size_in_mb", lambda _: reported_file_size_mb)
+    file_indices = _save_episodes_for_rollover(
+        tmp_path / "meta_rollover_limit",
+        n_episodes=len(expected_file_indices),
+        episode_length=50,
+        metadata_buffer_size=1,
+        data_files_size_in_mb=1,
+    )
+
+    assert file_indices == expected_file_indices
+
+
+def test_episodes_metadata_rollover_accounts_for_buffered_rows(tmp_path, monkeypatch):
+    """Pending buffered rows must be included when projecting shard size."""
+    root = tmp_path / "meta_rollover_buffered"
+    # Constant reported file size of 0.85 MB for any existing shard:
+    # after the initial 10-row flush, the estimated row size is 0.085 MB/row.
+    # - ep 10 (pending=1): 0.85 + 0.085 = 0.935 < 1.0 -> stays buffered in file 0
+    # - ep 11 (pending=2): 0.85 + 0.170 = 1.020 >= 1.0 -> flushes ep 10, rolls ep 11 to file 1
+    # - ep 12: file 1 does not exist on disk yet -> stays buffered in file 1
+    monkeypatch.setattr(dataset_metadata_module, "get_file_size_in_mb", lambda _: 0.85)
+    file_indices = _save_episodes_for_rollover(
+        root, n_episodes=13, episode_length=5, metadata_buffer_size=10, data_files_size_in_mb=1
+    )
+
+    assert file_indices == [0] * 11 + [1, 1]
+
+    shards = sorted((root / "meta" / "episodes").rglob("*.parquet"))
+    assert [p.relative_to(root / "meta" / "episodes").as_posix() for p in shards] == [
+        "chunk-000/file-000.parquet",
+        "chunk-000/file-001.parquet",
+    ]
+    shard_episodes = [
+        pq.read_table(p, columns=["episode_index"])["episode_index"].to_pylist() for p in shards
+    ]
+    assert shard_episodes == [list(range(11)), [11, 12]]
 
 
 # ── Chunk settings ───────────────────────────────────────────────────
