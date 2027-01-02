@@ -86,7 +86,6 @@ jobs:
           policy = config["policies"][os.environ["POLICY"]]
           print(f"extra={shlex.quote(policy.get('extra', ''))}")
           print(f"args=({shlex.join(config['defaults'] + policy.get('args', []))})")
-          print(f"pip_install=({shlex.join(policy.get('pip_install', []))})")
           for key, value in policy.get("env", {}).items():
               print(f"export {key}={shlex.quote(value)}")
           PY
@@ -94,9 +93,6 @@ jobs:
           extras=(--extra training)
           if [[ -n "$extra" ]]; then extras+=(--extra "$extra"); fi
           uv sync --locked "${extras[@]}"
-          if (( ${#pip_install[@]} > 0 )); then
-            uv pip install --python /tmp/venv/bin/python "${pip_install[@]}"
-          fi
           uv run --no-sync python benchmarks/profile_policies.py --policy.type="$POLICY" "${args[@]}" \
             --profile_mode="$MODE" --trace="$TRACE" --output_dir="profiling-results/$POLICY"
       - name: Upload results even when profiling fails
