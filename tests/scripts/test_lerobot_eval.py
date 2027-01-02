@@ -26,7 +26,7 @@ pytest.importorskip("datasets")
 from lerobot.configs import FeatureType, PolicyFeature
 from lerobot.datasets.io_utils import load_info
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.envs import make_env
+from lerobot.envs import PushtEnvConfig, descriptor_features, make_env
 from lerobot.lerobot_types import TransitionKey
 from lerobot.policies import PreTrainedPolicy
 from lerobot.policies.flux3 import make_flux3_pre_post_processors
@@ -256,7 +256,6 @@ def test_rollout_ends_at_the_step_cap_below_the_env_limit():
 
 def test_eval_consent_is_the_env_own():
     from lerobot.configs.eval import EvalPipelineConfig
-    from lerobot.envs.configs import PushtEnvConfig
 
     with pytest.raises(ValueError, match="--env.trust_remote_code=true"):
         EvalPipelineConfig(env=PushtEnvConfig(), trust_remote_code=True)
@@ -291,10 +290,44 @@ def test_rollout_saves_recordings_at_the_step_cap(tmp_path):
     assert result["done"].tolist() == [[True, True, True], [False, False, True]]
     for index, expected in enumerate(([True], [False, False, True])):
         root = tmp_path / "recordings" / f"env_{index}"
-        assert load_info(root).total_episodes == 1
+        info = load_info(root)
+        assert info.total_episodes == 1
+        assert info.robot_type is None
+        assert info.features[ACTION]["names"] is None
+        assert info.features[OBS_STATE]["names"] is None
         dataset = LeRobotDataset(repo_id=f"eval_recording_env_{index}", root=root)
         assert [bool(dataset[i]["next.done"].item()) for i in range(len(dataset))] == expected
         assert bool(dataset[len(dataset) - 1]["next.success"].item()) == (index == 0)
+
+
+def test_pusht_recording_matches_reference_metadata(tmp_path: Path):
+    pytest.importorskip("gym_pusht")
+
+    class _Policy(_RecordingPolicy):
+        def select_action(self, observation):
+            return torch.tensor([[256.0, 256.0]])
+
+    env = make_env(PushtEnvConfig(), n_envs=1)["PushT-v0"][0]
+    pipeline = PolicyProcessorPipeline([])
+    try:
+        rollout(
+            env=env,
+            policy=_Policy(),
+            env_preprocessor=pipeline,
+            env_postprocessor=pipeline,
+            preprocessor=pipeline,
+            postprocessor=_action_postprocessor(),
+            max_episode_steps=2,
+            recording_dir=tmp_path / "recording",
+            env_features=descriptor_features(env.descriptor),
+        )
+    finally:
+        env.close()
+
+    info = load_info(tmp_path / "recording")
+    assert info.robot_type == "unknown"
+    for key in (OBS_STATE, ACTION):
+        assert info.features[key]["names"] == {"motors": ["motor_0", "motor_1"]}
 
 
 class DummyCountingEnv(gym.Env):
