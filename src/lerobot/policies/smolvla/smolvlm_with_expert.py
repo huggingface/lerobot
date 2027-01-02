@@ -260,9 +260,12 @@ class SmolVLMWithExpertModel(nn.Module):
         key_states = torch.cat(key_states, dim=1)
         value_states = torch.cat(value_states, dim=1)
         seq_len = query_states.shape[1]
+        cache_len = (
+            past_key_values.get_seq_length(layer_idx) if (use_cache and past_key_values is not None) else 0
+        )
         if seq_len < position_ids.shape[1]:
             _position_ids = position_ids[:, :seq_len]
-            _attention_mask = attention_mask[:, :seq_len, :seq_len]
+            _attention_mask = attention_mask[:, :seq_len, : cache_len + seq_len]
         else:
             _position_ids = position_ids
             _attention_mask = attention_mask
@@ -314,11 +317,11 @@ class SmolVLMWithExpertModel(nn.Module):
             f"Both len(inputs_embeds) == {len(inputs_embeds)} and past_key_values is {past_key_values}"
         )
 
-        if len(inputs_embeds) == 2 and not past_key_values:
-            # Prefix attention
+        if len(inputs_embeds) == 2 and inputs_embeds[0] is not None:
+            # Prefix attention (full prefix when past_key_values is None, or prefix tail such as
+            # state tokens attending to a prefilled frozen VL KV cache when past_key_values is set).
             seq_len = inputs_embeds[0].shape[1]
             position_id, expert_position_id = position_ids[:, :seq_len], position_ids[:, seq_len:]
-            prefix_attention_mask = attention_mask[:, :seq_len, :seq_len]
 
             layer = model_layers[0][layer_idx]
 
@@ -336,20 +339,26 @@ class SmolVLMWithExpertModel(nn.Module):
             query_states = apply_rope(query_state, position_id)
             key_states = apply_rope(key_state, position_id)
 
+            if use_cache and past_key_values is not None:
+                cached_k = past_key_values.layers[layer_idx].keys.transpose(1, 2)
+                cached_v = past_key_values.layers[layer_idx].values.transpose(1, 2)
+                key_states = torch.cat([cached_k, key_states], dim=1)
+                value_states = torch.cat([cached_v, value_states], dim=1)
+
+            prefix_attention_mask = attention_mask[:, :seq_len, : key_states.shape[1]]
             att_output = attention_interface(
                 prefix_attention_mask, batch_size, head_dim, query_states, key_states, value_states
             )
             att_outputs.append(att_output)
         else:
             expert_position_id = position_ids
-
-        if use_cache and past_key_values is not None:
-            # Cross-attention layers never fill the cache themselves: during the prefix prefill every
-            # layer goes through `forward_attn_layer`, which stores the (post-RoPE) VLM K/V for this
-            # layer index. Here we only read them back (no concatenation: the expert cross-attends to
-            # the fixed prefix). `DynamicCache` stores [batch, heads, seq, head_dim]; transpose back.
-            key_states = past_key_values.layers[layer_idx].keys.transpose(1, 2)
-            value_states = past_key_values.layers[layer_idx].values.transpose(1, 2)
+            if use_cache and past_key_values is not None:
+                # Cross-attention layers never fill the cache themselves: during the prefix prefill every
+                # layer goes through `forward_attn_layer`, which stores the (post-RoPE) VLM K/V for this
+                # layer index. Here we only read them back (no concatenation: the expert cross-attends to
+                # the fixed prefix). `DynamicCache` stores [batch, heads, seq, head_dim]; transpose back.
+                key_states = past_key_values.layers[layer_idx].keys.transpose(1, 2)
+                value_states = past_key_values.layers[layer_idx].values.transpose(1, 2)
 
         # Expert
         expert_layer = model_layers[1][layer_idx]
