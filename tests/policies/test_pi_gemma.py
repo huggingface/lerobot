@@ -30,6 +30,7 @@ pytest.importorskip("transformers")
 from transformers.models.gemma.configuration_gemma import GemmaConfig  # noqa: E402
 
 from lerobot.policies.pi_gemma import (  # noqa: E402
+    PiGemmaModel,
     PiGemmaRMSNorm,
     _get_pi_gemma_decoder_layer_base,
 )
@@ -115,3 +116,62 @@ def test_pi_gemma_decoder_layer_accepts_both_cond_shapes(cond_shape):
     out = out[0] if isinstance(out, tuple) else out
 
     assert out.shape == (BATCH, TOKENS, HIDDEN)
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_pi_gemma_model_output_attentions_returns_attention_weights(batch_size):
+    """output_attentions=True must return (B, num_heads, T, T) attention weights instead of indexing hidden_states."""
+    torch.manual_seed(0)
+    config = GemmaConfig(
+        hidden_size=HIDDEN,
+        intermediate_size=2 * HIDDEN,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        vocab_size=32,
+    )
+    config._attn_implementation = "eager"  # noqa: SLF001
+    model = PiGemmaModel(config).eval()
+    input_ids = torch.randint(0, 32, (batch_size, TOKENS))
+
+    baseline = model(input_ids=input_ids, output_attentions=False)
+    out = model(input_ids=input_ids, output_attentions=True)
+
+    assert baseline.attentions is None
+    assert out.attentions is not None
+    assert len(out.attentions) == config.num_hidden_layers
+    torch.testing.assert_close(out.last_hidden_state, baseline.last_hidden_state)
+    for attn in out.attentions:
+        assert attn.shape == (batch_size, config.num_attention_heads, TOKENS, TOKENS)
+        torch.testing.assert_close(
+            attn.sum(dim=-1),
+            torch.ones(batch_size, config.num_attention_heads, TOKENS),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+
+def test_pi_gemma_model_config_output_attentions_enabled():
+    """config.output_attentions=True must also return per-layer attention weights when forward omits the flag."""
+    torch.manual_seed(0)
+    config = GemmaConfig(
+        hidden_size=HIDDEN,
+        intermediate_size=2 * HIDDEN,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        vocab_size=32,
+        output_attentions=True,
+    )
+    config._attn_implementation = "eager"  # noqa: SLF001
+    model = PiGemmaModel(config).eval()
+    input_ids = torch.randint(0, 32, (1, TOKENS))
+
+    out = model(input_ids=input_ids)
+
+    assert out.attentions is not None
+    assert len(out.attentions) == config.num_hidden_layers
+    for attn in out.attentions:
+        assert attn.shape == (1, config.num_attention_heads, TOKENS, TOKENS)
