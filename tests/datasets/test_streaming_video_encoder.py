@@ -686,6 +686,41 @@ class TestStreamingEncoderIntegration:
 
         dataset.finalize()
 
+    @pytest.mark.parametrize("lengths", [[1], [3, 1, 3]])
+    def test_single_frame_episode_round_trips(self, tmp_path, lengths):
+        """A one-frame episode must record video stats like any other. Without them, finalize() fails
+        and the metadata of every episode buffered with it is lost."""
+        from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+        video_key = "observation.images.cam"
+        root = tmp_path / "single_frame"
+        dataset = LeRobotDataset.create(
+            repo_id="test/single_frame",
+            fps=30,
+            features={
+                video_key: {"dtype": "video", "shape": (64, 96, 3), "names": ["height", "width", "channels"]},
+                "action": {"dtype": "float32", "shape": (2,), "names": ["j1", "j2"]},
+            },
+            root=root,
+            streaming_encoding=True,
+        )
+        for length in lengths:
+            for _ in range(length):
+                dataset.add_frame(
+                    {
+                        video_key: np.random.randint(0, 255, (64, 96, 3), dtype=np.uint8),
+                        "action": np.random.randn(2).astype(np.float32),
+                        "task": "test task",
+                    }
+                )
+            dataset.save_episode()
+        dataset.finalize()
+
+        reloaded = LeRobotDataset("test/single_frame", root=root)
+        assert list(reloaded.meta.episodes["length"]) == lengths
+        assert video_key in reloaded.meta.stats
+        assert reloaded[len(reloaded) - 1][video_key].shape == (3, 64, 96)
+
     def test_clear_episode_buffer_cancels_streaming(self, tmp_path):
         """Test that clearing episode buffer cancels streaming encoding."""
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
