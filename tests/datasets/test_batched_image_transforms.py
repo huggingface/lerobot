@@ -264,6 +264,55 @@ def test_random_subset_apply_selects_n_subset_per_sample_without_replacement():
     )
 
 
+@pytest.mark.parametrize("probability", [0.0, 0.5, 1.0])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_inplace_erasing_matches_out_of_place_and_preserves_input(
+    probability: float, transpose: bool
+) -> None:
+    frames = torch.ones(4, 2, 3, 8, 12)
+    if transpose:
+        frames = frames.transpose(-1, -2)
+    erase = PerSampleTransform(v2.RandomErasing(p=probability, inplace=True))
+    reference = PerSampleTransform(v2.RandomErasing(p=probability, inplace=False))
+    params = erase.make_params(frames.shape, CPU, _generator(42))
+    expected = reference.transform(frames, params)
+    result = erase.transform(frames, params)
+
+    assert torch.equal(result, expected)
+    assert result.is_contiguous()
+    result.zero_()
+    assert torch.all(frames == 1.0)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_inplace_erasing_keeps_hook_outputs_separate(replace: bool) -> None:
+    erase = v2.RandomErasing(p=1.0, scale=(0.25, 0.25), ratio=(1.0, 1.0), inplace=True)
+    retained = []
+
+    def hook(module: torch.nn.Module, args: tuple, output: Tensor) -> Tensor | None:
+        retained.append(output)
+        return output + 1 if replace else None
+
+    erase.register_forward_hook(hook)
+    frames = torch.ones(2, 1, 3, 8, 8)
+    result = PerSampleTransform(erase).transform(frames, {"seed": None})
+    assert torch.all(frames == 1.0)
+    assert (retained[0] == 0).any()
+    expected = torch.stack(retained) + int(replace)
+    retained[0].zero_()
+    assert torch.equal(result, expected)
+
+
+def test_inplace_erasing_preserves_gradients() -> None:
+    frames = torch.ones(2, 1, 3, 8, 8, requires_grad=True)
+    erase = PerSampleTransform(v2.RandomErasing(p=1.0, scale=(0.25, 0.25), ratio=(1.0, 1.0), inplace=True))
+    result = erase.transform(frames, {"seed": None})
+    result.sum().backward()
+    assert torch.all(frames == 1.0)
+    assert (result == 0).any()
+    torch.testing.assert_close(frames.grad, result.detach())
+
+
 def test_random_subset_apply_respects_weights():
     frames = torch.zeros(2000, 1, 1, 1, 1)
     identity = make_batched_transform_from_config(ImageTransformConfig(type="Identity"))
