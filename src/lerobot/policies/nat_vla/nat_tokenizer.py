@@ -15,6 +15,7 @@
 """NAT tokenizer: action chunks to time-ordered tokens and back."""
 
 import math
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -152,7 +153,10 @@ class ActionEncoder(nn.Module):
         for stage in self.stages:
             hidden = stage(hidden)
         sequence = hidden.permute(2, 0, 1)
-        return self.output_conv(functional.elu((self.lstm(sequence)[0] + sequence).permute(1, 2, 0)))
+        # PyTorch 2.16.0 fails without gradients for a batch of 1 on some ARM CPUs (pytorch/pytorch#210121).
+        with torch.enable_grad() if hidden.is_cpu else nullcontext():
+            recurrent = self.lstm(sequence)[0]
+        return self.output_conv(functional.elu((recurrent + sequence).permute(1, 2, 0)))
 
 
 class EncoderStage(nn.Module):

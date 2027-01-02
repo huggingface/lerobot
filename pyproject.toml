@@ -59,7 +59,7 @@ keywords = ["lerobot", "huggingface", "robotics",  "machine learning", "artifici
 
 dependencies = [
     # Core ML
-    "torch>=2.7,<2.16.0",
+    "torch>=2.7,<2.17.0",
     "torchvision>=0.22.0,<0.30.0",
     "numpy>=2.0.0,<2.6.0", # NOTE: Explicitly listing numpy helps the resolver converge faster.
     "opencv-python-headless>=4.10.0.84,<4.15.0",

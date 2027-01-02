@@ -181,6 +181,16 @@ def test_a_token_prefix_decodes_the_first_steps_of_the_chunk(policy, steps, toke
     )
 
 
+def test_the_lstm_of_the_action_encoder_runs_with_gradients_on_a_cpu(policy):
+    """Without them, PyTorch 2.16.0 fails for one robot on some ARM CPUs, and CI has no such CPU."""
+    modes = []
+    lstm = policy.action_tokenizer.encoder.lstm
+    with torch.no_grad(), lstm.register_forward_pre_hook(lambda *_: modes.append(torch.is_grad_enabled())):
+        policy.action_tokenizer.encode(observations(with_actions=True)["action"])
+
+    assert modes == [True]
+
+
 def test_the_streaming_decoder_returns_each_latent_as_its_tokens_arrive(policy):
     action_tokens = policy.action_tokenizer.encode(observations(with_actions=True)["action"])
     decoder = policy.action_tokenizer.stream(action_dim=7)
