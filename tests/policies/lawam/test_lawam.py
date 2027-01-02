@@ -54,6 +54,7 @@ from lerobot.policies.lawam.vlas.flowmatching_expert import (
     ConditionalFlowMatchingHead,
     build_time_grid,
 )
+from lerobot.policies.lawam.vlas.lawam import VLMToLAMQFormer
 from lerobot.policies.lawam.vlas.qwen3vl import (
     freeze_qwen3vl,
     keep_first_n_llm_layers,
@@ -774,6 +775,22 @@ def test_lam_modal_mask_allows_query_and_same_modality_attention() -> None:
     assert mask[0, 2]
     assert mask[1, 3]
     assert not mask[0, 1]
+
+
+def test_vlm_to_lam_head_takes_bfloat16_hidden_states_without_autocast() -> None:
+    head = VLMToLAMQFormer(vlm_hidden_dim=64, lam_code_dim=16, num_heads=2)
+    hidden = torch.randn(2, 5, 64).bfloat16().requires_grad_()
+    latent = head(hidden)
+    torch.testing.assert_close(latent, head(hidden.float()), rtol=0, atol=0)
+    latent[..., 0].sum().backward()
+    assert hidden.grad.any()  # the VLM trains through this head
+
+
+def test_vlm_to_lam_head_leaves_the_casts_to_autocast() -> None:
+    head = VLMToLAMQFormer(vlm_hidden_dim=64, lam_code_dim=16, num_heads=2)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        # Hidden states cast to float32 here would change the results on a GPU.
+        assert head(torch.randn(2, 5, 64).bfloat16()).dtype == torch.bfloat16
 
 
 def test_qwen3vl_freeze_and_layer_selection() -> None:

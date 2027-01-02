@@ -126,6 +126,9 @@ class VLMToLAMQFormer(nn.Module):
         self.final_norm = nn.LayerNorm(int(lam_code_dim))
 
     def forward(self, context: torch.Tensor) -> torch.Tensor:
+        # Without autocast, nothing else casts the bfloat16 states of the VLM for this float32 head.
+        if not torch.is_autocast_enabled(context.device.type):
+            context = context.to(self.query.dtype)
         bsz = int(context.shape[0])
         queries = self.query.expand(bsz, -1, -1).to(device=context.device, dtype=context.dtype)
         for norm_q, norm_kv, xattn, ffn in zip(
