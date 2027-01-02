@@ -85,6 +85,19 @@ pytest -sv tests -m dataset
 
 The GPU Tests CI only runs tests marked `gpu`. Every test under `tests/policies` and every `@require_cuda` test gets it automatically; mark any other test that uses CUDA with `@pytest.mark.gpu`.
 
+Tests run offline: the Hugging Face Hub is unreachable (`HF_HUB_OFFLINE=1`, and any Hub request fails with a hint), so build the datasets and checkpoints a test needs locally with the fixtures in `tests/fixtures/`, or mock the Hub call. A test that really needs the Hub is marked `@pytest.mark.hub` and skipped unless you pass `--hub`, which also lets every other test go online; Fast Tests runs offline, Full Tests passes `--hub`. Your local Hub cache still answers offline lookups, so to see what CI sees, run with an empty `HF_HOME`:
+
+```bash
+HF_HOME=$(mktemp -d) pytest -sv tests/datasets   # offline, as in Fast Tests
+pytest -sv tests/datasets --hub                   # with the Hub, as in Full Tests
+```
+
+Fast Tests reports line coverage of `src/lerobot` in its job summary. To measure it locally:
+
+```bash
+pytest tests -m base --cov --cov-report=term-missing
+```
+
 ## Submitting Issues & Pull Requests
 
 Use the templates for required fields and examples.

@@ -1608,12 +1608,32 @@ def test_modify_tasks_keeps_original_when_not_overridden(sample_dataset):
     assert modified_dataset.meta.episodes[4]["tasks"][0] == "New Task A"
 
 
-def test_convert_image_to_video_dataset(tmp_path):
-    """Test converting lerobot/pusht_image dataset to video format."""
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+@pytest.fixture
+def image_dataset(tmp_path, empty_lerobot_dataset_factory):
+    """A local image dataset shaped like lerobot/pusht_image: three episodes of four frames."""
+    features = {
+        "action": {"dtype": "float32", "shape": (2,), "names": ["x", "y"]},
+        "observation.state": {"dtype": "float32", "shape": (2,), "names": ["x", "y"]},
+        "observation.image": {
+            "dtype": "image",
+            "shape": (96, 96, 3),
+            "names": ["height", "width", "channels"],
+        },
+    }
+    dataset = empty_lerobot_dataset_factory(
+        root=tmp_path / "pusht_image", features=features, use_videos=False
+    )
+    for _ in range(3):
+        add_frames(dataset, num_frames=4)
+        dataset.save_episode()
+    dataset.finalize()
+    return dataset
 
-    # Load the actual lerobot/pusht_image dataset (only first 2 episodes for speed)
-    source_dataset = LeRobotDataset("lerobot/pusht_image", episodes=[0, 1])
+
+def test_convert_image_to_video_dataset(tmp_path, image_dataset):
+    """Test converting an image dataset to video format."""
+    # Load only the first 2 episodes for speed
+    source_dataset = LeRobotDataset(image_dataset.repo_id, root=image_dataset.root, episodes=[0, 1])
 
     output_dir = tmp_path / "pusht_video"
 
@@ -1673,12 +1693,9 @@ def test_convert_image_to_video_dataset(tmp_path):
             shutil.rmtree(output_dir)
 
 
-def test_convert_image_to_video_dataset_subset_episodes(tmp_path):
-    """Test converting only specific episodes from lerobot/pusht_image to video format."""
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset
-
-    # Load the actual lerobot/pusht_image dataset (only first 3 episodes)
-    source_dataset = LeRobotDataset("lerobot/pusht_image", episodes=[0, 1, 2])
+def test_convert_image_to_video_dataset_subset_episodes(tmp_path, image_dataset):
+    """Test converting only specific episodes of an image dataset to video format."""
+    source_dataset = image_dataset
 
     output_dir = tmp_path / "pusht_video_subset"
 

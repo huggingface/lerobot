@@ -52,6 +52,7 @@ from lerobot.utils.import_utils import is_package_available
 from lerobot.utils.random_utils import seeded_context
 from lerobot.utils.utils import cycle
 from tests.artifacts.policies.save_policy_to_safetensors import get_policy_stats
+from tests.fixtures.constants import DUMMY_REPO_ID, DUMMY_VIDEO_INFO
 from tests.utils import DEVICE, require_cpu, require_env, require_x86_64_kernel
 
 pytestmark = pytest.mark.dataset
@@ -248,14 +249,26 @@ def test_policy(ds_repo_id, env_name, env_kwargs, policy_name, policy_kwargs):
 
 
 # TODO(rcadene, aliberts): This test is quite end-to-end. Move this test in test_optimizer?
-def test_act_backbone_lr():
+def test_act_backbone_lr(tmp_path, info_factory, lerobot_dataset_factory):
     """
     Test that the ACT policy can be instantiated with a different learning rate for the backbone.
     """
+    # A local dataset with the features of lerobot/aloha_sim_insertion_scripted: 14-dim state and action, one camera.
+    motor = {"dtype": "float32", "shape": (14,), "names": [f"motor_{i}" for i in range(14)]}
+    camera = {"shape": (64, 96, 3), "names": ["height", "width", "channels"], "info": DUMMY_VIDEO_INFO}
+    info = info_factory(
+        total_episodes=1,
+        total_frames=10,
+        total_tasks=1,
+        motor_features={ACTION: motor, OBS_STATE: motor},
+        camera_features={f"{OBS_IMAGES}.top": camera},
+        use_videos=False,
+    )
+    root = tmp_path / "dataset"
+    lerobot_dataset_factory(root=root, info=info, use_videos=False)
 
     cfg = TrainPipelineConfig(
-        # TODO(rcadene, aliberts): remove dataset download
-        dataset=DatasetConfig(repo_id="lerobot/aloha_sim_insertion_scripted", episodes=[0]),
+        dataset=DatasetConfig(repo_id=DUMMY_REPO_ID, root=str(root), episodes=[0]),
         policy=make_policy_config("act", optimizer_lr=0.01, optimizer_lr_backbone=0.001, push_to_hub=False),
     )
     cfg.policy.device = DEVICE

@@ -80,6 +80,7 @@ def _compute_relative_chunk_stats(action_chunks, states, mask):
 # Basic roundtrip tests
 
 
+@pytest.mark.hub
 def test_roundtrip_3d(action_dim):
     actions = torch.randn(4, CHUNK_SIZE, action_dim)
     state = torch.randn(4, action_dim)
@@ -88,6 +89,7 @@ def test_roundtrip_3d(action_dim):
     torch.testing.assert_close(recovered, actions)
 
 
+@pytest.mark.hub
 def test_roundtrip_2d(action_dim):
     actions = torch.randn(4, action_dim)
     state = torch.randn(4, action_dim)
@@ -96,6 +98,7 @@ def test_roundtrip_2d(action_dim):
     torch.testing.assert_close(recovered, actions)
 
 
+@pytest.mark.hub
 def test_stacked_state_anchors_on_the_current_frame(action_dim):
     """A (B, T_obs, state_dim) state collapses to frame 0, not to some mix of the stack."""
     actions = torch.randn(4, CHUNK_SIZE, action_dim)
@@ -107,6 +110,7 @@ def test_stacked_state_anchors_on_the_current_frame(action_dim):
     torch.testing.assert_close(to_absolute_actions(relative, stacked, mask), actions)
 
 
+@pytest.mark.hub
 def test_no_mutation(action_dim):
     actions = torch.randn(2, CHUNK_SIZE, action_dim)
     original = actions.clone()
@@ -129,6 +133,7 @@ def test_exclude_joints_supports_partial_name_matching():
 # Chunk-level relative stats test
 
 
+@pytest.mark.hub
 def test_chunk_stats_have_larger_std_than_frame_stats(dataset, action_dim):
     """Chunk-level relative stats should have larger std than per-frame relative stats."""
     action_chunks, states = _build_action_chunks(dataset, CHUNK_SIZE)
@@ -153,6 +158,7 @@ def test_chunk_stats_have_larger_std_than_frame_stats(dataset, action_dim):
 # Full pipeline roundtrip: relative → normalize → unnormalize → absolute
 
 
+@pytest.mark.hub
 def test_full_pipeline_roundtrip(dataset, action_dim):
     """Test the complete OpenPI pipeline: relative → normalize → unnormalize → absolute."""
     action_chunks, states = _build_action_chunks(dataset, CHUNK_SIZE)
@@ -192,6 +198,7 @@ def test_full_pipeline_roundtrip(dataset, action_dim):
     torch.testing.assert_close(recovered_actions, original_actions, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.hub
 def test_normalized_relative_values_are_reasonable(dataset, action_dim):
     """With correct chunk stats, normalized relative actions should be in a reasonable range."""
     action_chunks, states = _build_action_chunks(dataset, CHUNK_SIZE)
@@ -219,6 +226,7 @@ def test_normalized_relative_values_are_reasonable(dataset, action_dim):
     )
 
 
+@pytest.mark.hub
 def test_processor_step_roundtrip(dataset, action_dim):
     """RelativeActionsProcessorStep applies relative offsets; to_absolute_actions recovers original."""
     hf = dataset.hf_dataset
@@ -249,6 +257,7 @@ def test_reset_clears_the_cached_anchor():
     assert step.get_cached_state() is None
 
 
+@pytest.mark.hub
 def test_processor_step_disabled_is_noop(dataset, action_dim):
     """enabled=False should be a no-op."""
     hf = dataset.hf_dataset
@@ -265,6 +274,7 @@ def test_processor_step_disabled_is_noop(dataset, action_dim):
 # Training batch shape validation
 
 
+@pytest.mark.hub
 def test_relative_with_action_chunks(dataset, action_dim):
     """Verify relative actions work correctly with (B, chunk_size, action_dim) shaped actions."""
     action_chunks, states = _build_action_chunks(dataset, CHUNK_SIZE)
@@ -295,6 +305,7 @@ def test_relative_with_action_chunks(dataset, action_dim):
     torch.testing.assert_close(recovered, batch_actions)
 
 
+@pytest.mark.hub
 def test_relative_stats_match_actual_data_distribution(dataset, action_dim):
     """Verify computed stats match the actual relative-action distribution."""
     action_chunks, states = _build_action_chunks(dataset, CHUNK_SIZE)
@@ -323,6 +334,7 @@ def test_relative_stats_match_actual_data_distribution(dataset, action_dim):
     assert (relative_stats["mean"] < relative_stats["q99"]).all(), "mean should be < q99"
 
 
+@pytest.mark.hub
 def test_quantile_normalization_roundtrip(dataset, action_dim):
     """Full roundtrip with QUANTILES normalization (what OpenPI uses for pi05)."""
     action_chunks, states = _build_action_chunks(dataset, CHUNK_SIZE)
@@ -362,6 +374,7 @@ def test_quantile_normalization_roundtrip(dataset, action_dim):
     torch.testing.assert_close(recovered, original_actions, atol=1e-3, rtol=1e-3)
 
 
+@pytest.mark.hub
 def test_state_not_modified_by_relative_processor(dataset, action_dim):
     """State should never be modified by the relative-action processor."""
     hf = dataset.hf_dataset
