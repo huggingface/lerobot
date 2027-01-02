@@ -157,6 +157,21 @@ def test_load_episode_scores_returns_one_value_per_frame(tmp_path):
         load_episode_scores(dataset, "experiment", 1, ["missing"])
 
 
+def test_load_episode_scores_preserves_float64_values(tmp_path):
+    dataset = FakeDataset(tmp_path / "dataset", [3])
+
+    def function(episode_index: int):
+        frames = np.asarray([0, 2], dtype=np.int64)
+        return frames, {COLUMN: np.asarray([0.50000001, 0.50000002], dtype=np.float64)}
+
+    add_scores(dataset, "experiment", function, info=INFO)
+
+    result = load_episode_scores(dataset, "experiment", 0)
+
+    np.testing.assert_array_equal(result[COLUMN][[0, 2]], [0.50000001, 0.50000002])
+    assert np.isnan(result[COLUMN][1])
+
+
 def test_scores_load_selected_columns(tmp_path):
     dataset = FakeDataset(tmp_path / "dataset", [2])
     add_scores(dataset, "test", dense(dataset), info=INFO)
