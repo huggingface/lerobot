@@ -164,6 +164,9 @@ class YamFollowerRobotConfig(RobotConfig, YamFollowerConfig):
             Robot identifier, used to name the saved gripper calibration.
         calibration_dir (`pathlib.Path | None`, *optional*):
             Directory of the gripper calibration file.
+        controller (`lerobot.controllers.configs.ControllerConfig | None`, *optional*):
+            The controller driving the robot's joints (`--robot.controller.type=...`), if any.
+            The robot must expose `LowLevelControl` (see `lerobot.controllers`).
     """
 
     def __post_init__(self) -> None:

@@ -1,0 +1,761 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests of ``ControlledRobot`` against a fake driver.
+
+The driver records every command it would put on the wire, in order, so the tests assert on what
+reaches the motors rather than on the wrapper's internals. No hardware, SDK or checkpoint is used.
+"""
+
+import math
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from lerobot.controllers import ControlledRobot, Controller, LowLevelControl
+from lerobot.utils.errors import DeviceNotConnectedError
+from tests.mocks.mock_low_level_robot import (
+    ARMS,
+    LEGS,
+    TOKEN,
+    WAIT_S,
+    FakeClock,
+    FakeDriver,
+    FakeDriverConfig,
+    JoystickController,
+    TokenController,
+)
+
+
+@pytest.fixture
+def driver(tmp_path: Path) -> FakeDriver:
+    return FakeDriver(FakeDriverConfig(id="fake", calibration_dir=tmp_path))
+
+
+@pytest.fixture
+def connected(driver: FakeDriver) -> Iterator[Any]:
+    """Build a connected ControlledRobot around `driver`, and disconnect it after the test."""
+    robots: list[ControlledRobot] = []
+
+    def _connected(controller: Controller) -> ControlledRobot:
+        robot = ControlledRobot(driver, controller)
+        robots.append(robot)
+        robot.connect()
+        return robot
+
+    yield _connected
+    for robot in robots:
+        robot.disconnect()
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+@pytest.fixture
+def clocked(tmp_path: Path, clock: FakeClock) -> Iterator[Any]:
+    """Like `connected`, with the driver and the wrapper both reading the fake `clock`."""
+    robots: list[ControlledRobot] = []
+
+    def _connected(controller: Controller) -> ControlledRobot:
+        driver = FakeDriver(FakeDriverConfig(id="fake", calibration_dir=tmp_path), clock=clock)
+        robot = ControlledRobot(driver, controller, clock=clock)
+        robots.append(robot)
+        robot.connect()
+        return robot
+
+    yield _connected
+    for robot in robots:
+        robot.disconnect()
+
+
+def wait_for_controller_threads_to_exit() -> None:
+    deadline = time.monotonic() + WAIT_S
+    while any(thread.name == "fake_driver-controller" for thread in threading.enumerate()):
+        assert time.monotonic() < deadline, "controller thread never returned"
+        time.sleep(0.001)
+
+
+NEUTRAL_LEGS = ("targets", {"knee.q": 0.0, "hip.q": 0.0})
+
+
+def test_fake_driver_exposes_low_level_control(driver: FakeDriver) -> None:
+    assert isinstance(driver, LowLevelControl)
+
+
+class TestJointOwnership:
+    def test_locomotion_action_features_are_its_commands_and_the_direct_joints(
+        self, driver: FakeDriver
+    ) -> None:
+        robot = ControlledRobot(driver, JoystickController())
+        assert set(robot.action_features) == {"remote.lx", "remote.ly", *ARMS}
+
+    def test_whole_body_action_features_are_its_commands_only(self, driver: FakeDriver) -> None:
+        robot = ControlledRobot(driver, TokenController())
+        assert set(robot.action_features) == set(TOKEN)
+
+    def test_a_joint_the_controller_targets_is_never_direct(self, driver: FakeDriver) -> None:
+        class ElbowController(JoystickController):
+            target_joint_names = (*LEGS, "elbow.q")
+
+        robot = ControlledRobot(driver, ElbowController())
+        assert set(robot.action_features) == {"remote.lx", "remote.ly", "wrist.q"}
+
+    def test_commands_reach_the_controller_and_direct_joints_reach_the_driver(self, connected: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+
+        sent = robot.send_action({"remote.lx": 0.5, "elbow.q": 0.3})
+
+        assert sent == {"remote.lx": 0.5, "elbow.q": 0.3}
+        assert ("direct", {"elbow.q": 0.3}) in driver.packets
+        assert controller.wait_steps() == {"remote.lx": 0.5}
+        assert driver.wait_for("targets") == ("targets", {"knee.q": 0.5, "hip.q": 0.0})
+
+    def test_whole_body_controller_rejects_a_direct_joint_target(self, connected: Any) -> None:
+        """SONIC's action space is its token: an elbow target must not reach the motors."""
+        controller = TokenController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action(TOKEN)
+        controller.wait_steps()
+
+        with pytest.raises(ValueError, match=r"does not accept \['elbow\.q'\]"):
+            robot.send_action({"elbow.q": 0.3})
+
+        assert "direct" not in driver.kinds()
+
+    @pytest.mark.parametrize("bad_key", ["hip.q", "token.0.pos", "typo"])
+    def test_one_invalid_key_rejects_the_whole_update(self, connected: Any, bad_key: str) -> None:
+        """The valid part of a rejected update reaches neither the controller nor the driver."""
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.25, "elbow.q": 0.1})
+        controller.wait_steps()
+        direct_before = driver.kinds().count("direct")
+
+        with pytest.raises(ValueError, match="does not accept"):
+            robot.send_action({"remote.lx": 0.9, "elbow.q": 0.7, bad_key: 1.0})
+
+        assert controller.wait_steps() == {"remote.lx": 0.25}
+        assert driver.kinds().count("direct") == direct_before
+        assert driver.wait_for("targets")[1]["knee.q"] == 0.25
+
+    def test_joystick_axes_update_independently(self, connected: Any) -> None:
+        """A teleoperator may send one axis at a time: the other keeps its last value."""
+        controller = JoystickController()
+        robot = connected(controller)
+
+        robot.send_action({"remote.lx": 0.5, "remote.ly": -0.5})
+        robot.send_action({"remote.lx": 0.25})
+
+        assert controller.wait_steps() == {"remote.lx": 0.25, "remote.ly": -0.5}
+        assert robot.robot.wait_for("targets") == ("targets", {"knee.q": 0.25, "hip.q": -0.5})
+
+    def test_none_values_leave_the_last_command_in_place(self, connected: Any) -> None:
+        """A teleoperator with no reading for a key sends None: it is not a command."""
+        controller = JoystickController()
+        robot = connected(controller)
+
+        robot.send_action({"remote.lx": 0.5})
+        sent = robot.send_action({"remote.lx": None, "remote.ly": 0.1, "elbow.q": None})
+
+        assert sent == {"remote.ly": 0.1}
+        assert controller.wait_steps() == {"remote.lx": 0.5, "remote.ly": 0.1}
+        assert "direct" not in robot.robot.kinds()
+
+
+class TestFreshSession:
+    def test_session_starts_without_a_command(self, connected: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+
+        assert controller.wait_steps() == {}
+        assert robot.robot.wait_for("targets") == ("targets", {"knee.q": 0.0, "hip.q": 0.0})
+
+    def test_every_connect_resets_the_controller(self, connected: Any) -> None:
+        """Also for a controller without a home pose, whose history would otherwise survive."""
+        controller = JoystickController()
+        robot = connected(controller)
+        assert controller.resets == 1
+
+        robot.disconnect()
+        robot.connect()
+
+        assert controller.resets == 2
+
+    def test_reconnect_does_not_replay_the_walking_command(self, connected: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        assert driver.wait_for("targets")[1]["knee.q"] == 0.5
+
+        robot.disconnect()
+        published = len(driver.packets)
+        robot.connect()
+        controller.wait_steps()
+
+        assert all(
+            packet == ("targets", {"knee.q": 0.0, "hip.q": 0.0}) for packet in driver.packets[published:]
+        )
+
+    def test_reset_does_not_replay_the_last_command(self, connected: Any) -> None:
+        controller = TokenController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action(TOKEN)
+        controller.wait_steps()
+
+        robot.reset()
+        controller.wait_steps()
+
+        after_homing = driver.packets[len(driver.packets) - 1 - driver.kinds()[::-1].index("home") :]
+        assert after_homing[0][0] == "home"
+        neutral = dict.fromkeys(controller.target_joint_names, controller.NEUTRAL)
+        assert after_homing[1:] and all(packet == ("targets", neutral) for packet in after_homing[1:])
+        assert controller.resets == 2
+
+    def test_partial_whole_command_is_rejected_and_the_last_one_kept(self, connected: Any) -> None:
+        controller = TokenController()
+        robot = connected(controller)
+        robot.send_action(TOKEN)
+        partial = dict.fromkeys(list(TOKEN)[:-1], 9.0)
+
+        with pytest.raises(ValueError, match="4 command values together.*holds 3"):
+            robot.send_action(partial)
+
+        assert controller.wait_steps() == TOKEN
+
+
+class TestShutdown:
+    def test_stop_is_the_last_packet_when_inference_outlives_disconnect(self, driver: FakeDriver) -> None:
+        """Inference stalls, an arm command is queued, the robot disconnects, then inference returns."""
+        controller = JoystickController()
+        robot = ControlledRobot(driver, controller, step_timeout_s=0.05)
+        robot.connect()
+        robot.send_action({"remote.lx": 0.5})
+        driver.wait_for("targets")
+        controller.pause()
+
+        robot.send_action({"elbow.q": 0.3})  # Not held off by the stalled step.
+        with pytest.raises(TimeoutError, match="did not stop within 0.05 s"):
+            robot.disconnect()
+        published = list(driver.packets)
+        controller.gate.set()
+        wait_for_controller_threads_to_exit()
+
+        assert published[-2:] == [("direct", {"elbow.q": 0.3}), ("stop",)]
+        assert driver.packets == published, "the stalled step published after the stop"
+
+    def test_stop_is_the_last_packet_when_disconnect_waits_for_inference(self, connected: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        driver.wait_for("targets")
+        controller.pause()
+        targets_before = driver.kinds().count("targets")
+
+        threading.Timer(0.05, controller.gate.set).start()
+        robot.disconnect()
+
+        assert driver.packets[-1] == ("stop",)
+        assert driver.kinds().count("targets") == targets_before
+        wait_for_controller_threads_to_exit()
+
+    def test_reconnect_is_refused_while_the_old_thread_is_inside_a_step(self, driver: FakeDriver) -> None:
+        controller = JoystickController()
+        robot = ControlledRobot(driver, controller, step_timeout_s=0.05)
+        robot.connect()
+        controller.pause()
+        with pytest.raises(TimeoutError):
+            robot.disconnect()
+
+        with pytest.raises(RuntimeError, match="still inside a step"):
+            robot.connect()
+        assert driver.packets[-1] == ("stop",)
+
+        controller.gate.set()
+        wait_for_controller_threads_to_exit()
+        robot.connect()
+        assert driver.wait_for("targets") == NEUTRAL_LEGS
+        robot.disconnect()
+
+    def test_commands_after_disconnect_are_refused(self, connected: Any) -> None:
+        robot = connected(JoystickController())
+        driver = robot.robot
+        robot.disconnect()
+        published = list(driver.packets)
+
+        with pytest.raises(DeviceNotConnectedError):
+            robot.send_action({"elbow.q": 0.3})
+        with pytest.raises(DeviceNotConnectedError):
+            robot.reset()
+
+        assert driver.packets == published
+
+    def test_step_in_flight_is_dropped_by_reset(self, connected: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        driver.wait_for("targets")
+        controller.pause()
+
+        threading.Timer(0.05, controller.gate.set).start()
+        robot.reset()  # Waits for the step, which must not publish its walking target afterwards.
+        controller.wait_steps()
+
+        after_homing = driver.packets[driver.kinds().index("home") :]
+        assert after_homing[1:] and all(packet == NEUTRAL_LEGS for packet in after_homing[1:])
+
+    def test_reset_fails_the_session_when_the_step_never_returns(self, driver: FakeDriver) -> None:
+        controller = JoystickController()
+        robot = ControlledRobot(driver, controller, step_timeout_s=0.05)
+        robot.connect()
+        controller.pause()
+
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.reset()
+
+        assert isinstance(err.value.__cause__, TimeoutError)
+        assert driver.packets[-1] == ("stop",)
+        assert "home" not in driver.kinds()
+        controller.gate.set()
+        wait_for_controller_threads_to_exit()
+        assert driver.packets[-1] == ("stop",)
+        robot.disconnect()
+
+
+class TestControllerFailure:
+    def test_failure_stops_the_robot_and_refuses_every_later_command(self, connected: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        controller.failure = ValueError("inference failed")
+        driver.wait_until("stop")
+        published = list(driver.packets)
+
+        calls = (
+            robot.get_observation,
+            robot.reset,
+            robot.connect,
+            lambda: robot.send_action({"elbow.q": 0.3}),
+        )
+        for call in calls:
+            with pytest.raises(RuntimeError, match="Controller stopped") as err:
+                call()
+            assert err.value.__cause__ is controller.failure
+
+        assert driver.packets == published
+        assert published[-1] == ("stop",)
+
+    @pytest.mark.parametrize("bad", ["short-feedback", "undeclared-target"])
+    def test_bad_step_stops_the_robot_before_any_target_is_written(
+        self, driver: FakeDriver, connected: Any, bad: str
+    ) -> None:
+        controller = JoystickController()
+        if bad == "short-feedback":
+            driver.q = driver.q[:-1]
+        else:
+            controller.targets = lambda action, state: {"elbow.q": 0.1}  # type: ignore[method-assign]
+        robot = connected(controller)
+        driver.wait_until("stop")
+
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.get_observation()
+        assert isinstance(err.value.__cause__, ValueError)
+        assert "targets" not in driver.kinds()
+
+    def test_failed_stop_does_not_hide_the_failure(self, connected: Any, monkeypatch: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        stop_attempted = threading.Event()
+
+        def failing_stop() -> None:
+            stop_attempted.set()
+            raise OSError("transport unavailable")
+
+        monkeypatch.setattr(robot.robot, "stop", failing_stop)
+        controller.failure = ValueError("inference failed")
+        assert stop_attempted.wait(WAIT_S)
+        wait_for_controller_threads_to_exit()
+
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.send_action({"elbow.q": 0.3})
+        assert err.value.__cause__ is controller.failure
+        assert "direct" not in robot.robot.kinds()
+
+    def test_session_after_a_failure_starts_clean(self, connected: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        controller.failure = ValueError("inference failed")
+        driver.wait_until("stop")
+
+        robot.disconnect()
+        controller.failure = None
+        published = len(driver.packets)
+        robot.connect()
+        controller.wait_steps()
+
+        assert all(packet == NEUTRAL_LEGS for packet in driver.packets[published:])
+
+    def test_failure_of_a_step_that_outlived_its_session_changes_nothing(self, driver: FakeDriver) -> None:
+        controller = JoystickController()
+        robot = ControlledRobot(driver, controller, step_timeout_s=0.05)
+        robot.connect()
+        controller.pause()
+        with pytest.raises(TimeoutError):
+            robot.disconnect()
+        published = list(driver.packets)
+
+        controller.failure = ValueError("too late to matter")
+        controller.gate.set()
+        wait_for_controller_threads_to_exit()
+
+        assert driver.packets == published
+        controller.failure = None
+        robot.connect()  # The late failure is not held against the next session.
+        robot.disconnect()
+
+
+class TestValidation:
+    @pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf, "fast", [1.0, 2.0]])
+    @pytest.mark.parametrize("key", ["remote.lx", "elbow.q"])
+    def test_value_that_is_not_a_finite_number_rejects_the_whole_update(
+        self, connected: Any, key: str, bad: Any
+    ) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.25})
+        controller.wait_steps()
+
+        with pytest.raises(ValueError, match="not finite numbers"):
+            robot.send_action({"remote.lx": 0.9, "remote.ly": 0.9, "wrist.q": 0.4, key: bad})
+
+        assert controller.wait_steps() == {"remote.lx": 0.25}
+        assert "direct" not in driver.kinds()
+
+    def test_rejected_update_leaves_the_command_and_its_deadline_unchanged(
+        self, clocked: Any, clock: FakeClock
+    ) -> None:
+        controller = JoystickController()
+        robot = clocked(controller)
+        robot.send_action({"remote.lx": 0.5})  # In force until 1.0 s from now.
+        clock.advance(0.9)
+
+        for rejected in (
+            {"remote.lx": math.nan},
+            {"remote.lx": 0.9, "typo": 1.0},
+            {"remote.lx": 0.9, "hip.q": 0.0},
+        ):
+            with pytest.raises(ValueError):
+                robot.send_action(rejected)
+        assert controller.wait_steps() == {"remote.lx": 0.5}
+
+        clock.advance(0.2)  # Past the original deadline, well within one a rejected update would have set.
+        assert controller.wait_steps() == {}
+
+    @pytest.mark.parametrize("bad", [math.nan, math.inf])
+    def test_nonfinite_target_stops_the_robot_before_it_is_written(self, connected: Any, bad: float) -> None:
+        controller = JoystickController()
+        controller.targets = lambda action, state: {"knee.q": bad, "hip.q": 0.0}  # type: ignore[method-assign]
+        robot = connected(controller)
+        driver = robot.robot
+        driver.wait_until("stop")
+
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.send_action({"remote.lx": 0.1})
+        assert "nonfinite targets for ['knee.q']" in str(err.value.__cause__)
+        assert driver.kinds() == ["stop"]
+
+    def test_missing_target_stops_the_robot_before_anything_is_written(self, connected: Any) -> None:
+        """A step is published whole: half the legs is not a command."""
+        controller = JoystickController()
+        controller.targets = lambda action, state: {"knee.q": 0.1}  # type: ignore[method-assign]
+        robot = connected(controller)
+        driver = robot.robot
+        driver.wait_until("stop")
+
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.get_observation()
+        assert "no target for ['hip.q']" in str(err.value.__cause__)
+        assert driver.kinds() == ["stop"]
+
+
+class TestCommandTimeout:
+    def test_command_not_sent_again_falls_back_to_neutral(self, clocked: Any, clock: FakeClock) -> None:
+        controller = JoystickController()
+        robot = clocked(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        clock.advance(0.9)
+        assert controller.wait_steps() == {"remote.lx": 0.5}
+
+        clock.advance(0.2)
+
+        assert controller.wait_steps() == {}
+        assert driver.wait_for("targets") == NEUTRAL_LEGS
+
+    def test_sending_the_command_again_keeps_it_in_force(self, clocked: Any, clock: FakeClock) -> None:
+        controller = JoystickController()
+        robot = clocked(controller)
+        robot.send_action({"remote.lx": 0.5})
+        clock.advance(0.6)
+        robot.send_action({"remote.lx": 0.5})
+        clock.advance(0.6)
+
+        assert controller.wait_steps() == {"remote.lx": 0.5}
+
+    def test_arm_update_never_extends_a_walking_command(self, clocked: Any, clock: FakeClock) -> None:
+        controller = JoystickController()
+        robot = clocked(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        clock.advance(0.6)
+        robot.send_action({"elbow.q": 0.3})
+        clock.advance(0.6)
+
+        assert controller.wait_steps() == {}
+        assert driver.wait_for("targets") == NEUTRAL_LEGS
+
+    def test_each_axis_ages_on_its_own(self, clocked: Any, clock: FakeClock) -> None:
+        """An axis that keeps arriving does not keep a stale one alive."""
+        controller = JoystickController()
+        robot = clocked(controller)
+        robot.send_action({"remote.lx": 0.5})
+        clock.advance(0.6)
+        robot.send_action({"remote.ly": -0.5})
+        clock.advance(0.6)
+
+        assert controller.wait_steps() == {"remote.ly": -0.5}
+
+    def test_whole_command_ages_as_one(self, clocked: Any, clock: FakeClock) -> None:
+        controller = TokenController()
+        robot = clocked(controller)
+        robot.send_action(TOKEN)
+        clock.advance(0.9)
+        assert controller.wait_steps() == TOKEN
+
+        clock.advance(0.2)
+
+        assert controller.wait_steps() == {}
+
+    def test_step_whose_command_ran_out_while_it_computed_is_not_published(
+        self, clocked: Any, clock: FakeClock
+    ) -> None:
+        """The deadline holds when inference stalls: it is checked again right before the write."""
+        controller = JoystickController()
+        robot = clocked(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        driver.wait_for("targets")
+        controller.pause()
+        published = len(driver.packets)
+
+        clock.advance(1.5)
+        controller.gate.set()
+        controller.wait_steps()
+
+        assert all(packet == NEUTRAL_LEGS for packet in driver.packets[published:])
+
+    def test_timeout_is_the_controllers(self, clocked: Any, clock: FakeClock) -> None:
+        controller = JoystickController()
+        controller.command_timeout_s = 5.0
+        robot = clocked(controller)
+        robot.send_action({"remote.lx": 0.5})
+        clock.advance(4.0)
+        assert controller.wait_steps() == {"remote.lx": 0.5}
+
+        clock.advance(1.5)
+        assert controller.wait_steps() == {}
+
+    @pytest.mark.parametrize("field", ["command_timeout_s", "feedback_timeout_s"])
+    def test_timeouts_must_be_positive(self, driver: FakeDriver, field: str) -> None:
+        controller = JoystickController()
+        setattr(controller, field, 0.0)
+        with pytest.raises(ValueError, match="must be positive"):
+            ControlledRobot(driver, controller)
+
+
+class TestFeedbackTimeout:
+    def test_lost_feedback_stops_the_robot(self, clocked: Any, clock: FakeClock) -> None:
+        controller = JoystickController()
+        ages: list[float] = []
+
+        def targets(action: Any, state: Any) -> dict[str, float]:
+            ages.append(clock.now - state.received_at)
+            return NEUTRAL_LEGS[1]
+
+        controller.targets = targets  # type: ignore[method-assign]
+        robot = clocked(controller)
+        driver = robot.robot
+        driver.wait_for("targets")
+        driver.feedback_at = clock.now  # The robot goes silent.
+
+        clock.advance(0.4)
+        driver.wait_for("targets", count=2)  # Within the tolerance: still controlling.
+        assert "stop" not in driver.kinds()
+
+        # Between two steps, so the next one starts on a state that is already too old.
+        driver.after_targets = lambda: clock.advance(0.2)
+        driver.wait_until("stop")
+        wait_for_controller_threads_to_exit()
+
+        assert driver.packets[-1] == ("stop",)
+        assert max(ages) <= controller.feedback_timeout_s, "the controller was stepped on stale feedback"
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.send_action({"remote.lx": 0.1})
+        assert isinstance(err.value.__cause__, TimeoutError)
+        assert "0.600 s old" in str(err.value.__cause__)
+
+    def test_step_is_not_published_from_feedback_that_aged_while_it_computed(
+        self, clocked: Any, clock: FakeClock
+    ) -> None:
+        controller = JoystickController()
+        robot = clocked(controller)
+        driver = robot.robot
+        driver.wait_for("targets")
+        controller.pause()
+        published = len(driver.packets)
+
+        clock.advance(0.6)
+        controller.gate.set()
+        driver.wait_until("stop")
+        wait_for_controller_threads_to_exit()
+
+        assert driver.packets[published:] == [("stop",)]
+
+    def test_command_and_feedback_age_separately(self, clocked: Any, clock: FakeClock) -> None:
+        """A silent caller costs the command, not the session, while feedback keeps arriving."""
+        controller = JoystickController()
+        robot = clocked(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+
+        for _ in range(10):
+            clock.advance(0.3)
+            controller.wait_steps()
+
+        assert "stop" not in driver.kinds()
+        assert driver.wait_for("targets") == NEUTRAL_LEGS
+
+
+class TestLifecycle:
+    def test_is_connected_spans_the_session(self, driver: FakeDriver) -> None:
+        robot = ControlledRobot(driver, JoystickController())
+        assert not robot.is_connected
+
+        robot.connect()
+        assert robot.is_connected
+
+        robot.disconnect()
+        assert not robot.is_connected
+
+    def test_connecting_a_running_robot_does_nothing(self, connected: Any) -> None:
+        controller = TokenController()
+        controller.default_angles = np.zeros(4, np.float32)
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action(TOKEN)
+        controller.wait_steps()
+
+        robot.connect()
+        robot.connect(calibrate=False)
+
+        assert (driver.connects, controller.resets, driver.kinds().count("home")) == (1, 1, 1)
+        assert controller.wait_steps() == TOKEN, "the command of the running session was dropped"
+
+    def test_disconnecting_twice_is_safe(self, connected: Any) -> None:
+        robot = connected(JoystickController())
+        robot.disconnect()
+        robot.disconnect()
+        assert robot.robot.kinds().count("stop") == 1
+
+    def test_failed_startup_leaves_the_robot_disconnected(self, driver: FakeDriver, monkeypatch: Any) -> None:
+        controller = TokenController()
+        controller.default_angles = np.zeros(4, np.float32)
+        robot = ControlledRobot(driver, controller)
+        homing = OSError("homing failed")
+        with monkeypatch.context() as patched:
+            patched.setattr(driver, "reset", lambda **kwargs: (_ for _ in ()).throw(homing))
+
+            with pytest.raises(OSError, match="homing failed") as err:
+                robot.connect()
+
+        assert err.value is homing
+        assert err.value.__notes__ == [f"while connecting {robot}"]
+        assert not driver.is_connected and not robot.is_connected
+        assert driver.packets == [("stop",)]
+        wait_for_controller_threads_to_exit()
+
+        robot.connect()  # Nothing is left over to trip the retry.
+        assert driver.wait_for("targets")[0] == "targets"
+        robot.disconnect()
+
+    def test_failed_robot_connect_is_rolled_back(self, driver: FakeDriver, monkeypatch: Any) -> None:
+        robot = ControlledRobot(driver, JoystickController())
+        monkeypatch.setattr(
+            driver, "connect", lambda calibrate=True: (_ for _ in ()).throw(OSError("no link"))
+        )
+
+        with pytest.raises(OSError, match="no link"):
+            robot.connect()
+
+        assert driver.disconnects == 1
+        assert not robot.is_connected
+        wait_for_controller_threads_to_exit()
+
+    def test_failed_rollback_reports_both_errors(self, driver: FakeDriver, monkeypatch: Any) -> None:
+        robot = ControlledRobot(driver, JoystickController())
+        monkeypatch.setattr(
+            driver, "connect", lambda calibrate=True: (_ for _ in ()).throw(OSError("no link"))
+        )
+        monkeypatch.setattr(driver, "disconnect", lambda: (_ for _ in ()).throw(OSError("port stuck")))
+
+        with pytest.raises(ExceptionGroup, match="fully roll back") as err:
+            robot.connect()
+
+        assert [str(error) for error in err.value.exceptions] == ["no link", "port stuck"]
+
+    def test_failed_worker_stays_visible_until_disconnect(self, connected: Any) -> None:
+        """A failed session is neither reported as a healthy connection nor silently restarted."""
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        controller.failure = ValueError("inference failed")
+        driver.wait_until("stop")
+        wait_for_controller_threads_to_exit()
+
+        assert robot.is_connected, "the robot still has to be disconnected"
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="disconnect before restarting") as err:
+                robot.connect()
+            assert err.value.__cause__ is controller.failure
+        assert driver.connects == 1
+
+        robot.disconnect()
+        assert not robot.is_connected

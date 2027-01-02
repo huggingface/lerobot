@@ -1,0 +1,580 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""A robot whose joints a controller drives from its own thread."""
+
+import logging
+import math
+import threading
+import time
+from collections.abc import Callable
+from functools import cached_property
+from typing import Any, Protocol, runtime_checkable
+
+import numpy as np
+
+from lerobot.lerobot_types import RobotAction, RobotObservation
+from lerobot.robots import Robot, RobotConfig
+from lerobot.utils.errors import DeviceNotConnectedError
+
+from ._joint_map import JointMap
+from .controller import Controller, LowLevelState, mark_controlled
+
+logger = logging.getLogger(__name__)
+
+# How often the controller thread logs the rate it achieves.
+_RATE_LOG_PERIOD_S = 5.0
+
+
+@runtime_checkable
+class LowLevelControl(Protocol):
+    """What a robot exposes for a controller to drive its joints.
+
+    Joint targets are keyed by joint name; arrays (gains, poses) align index-for-index with
+    ``read_state().q``, the robot's canonical joint order. A simulated robot exposing the same
+    interface can feed the same controllers.
+    """
+
+    config: RobotConfig
+
+    @property
+    def state_joint_names(self) -> tuple[str, ...]:
+        """Joint keys in read_state().q/dq and hardware gain/home array order."""
+        ...
+
+    @property
+    def writable_joint_names(self) -> tuple[str, ...]:
+        """Joint keys accepted by write_joint_targets on this embodiment (not all telemetry slots)."""
+        ...
+
+    @property
+    def control_lock(self) -> threading.RLock:
+        """Reentrant lock deciding who drives the joints over a span of time: one controller tick, or a
+        whole reset sweep."""
+        ...
+
+    @property
+    def passthrough_features(self) -> dict[str, type]:
+        """The joint targets callers can still send while a controller runs (the G1's arms)."""
+        ...
+
+    def read_state(self) -> LowLevelState | None:
+        """The latest low-level state, decoded into arrays, or None before the first one.
+
+        Its `received_at` is the `time.monotonic()` at which the transport delivered it.
+        """
+        ...
+
+    def write_joint_targets(
+        self, targets: dict[str, float], kp: np.ndarray | None = None, kd: np.ndarray | None = None
+    ) -> None:
+        """Write absolute joint targets, with these PD gains instead of the robot's when given."""
+        ...
+
+    def set_gains(self, kp: np.ndarray, kd: np.ndarray) -> None:
+        """Set the PD gains the robot holds its joints with, from connect on."""
+        ...
+
+    def stop(self) -> None:
+        """Stop actuation after a controller failure, without disconnecting the transport."""
+        ...
+
+    def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
+        """Move to `default_positions`, the robot's default pose when None, holding `control_lock`."""
+        ...
+
+
+class ControlledRobot(Robot):
+    """A robot whose joints a controller drives from its own thread, at the controller's rate.
+
+    `make_robot_from_config` builds one when the robot's config names a controller
+    (`--robot.controller.type=...`), so teleoperation, recording and rollout see a robot whose actions
+    are the controller's commands. Every `control_dt`, the thread hands the controller the robot's
+    latest low-level state and the last command, and writes the joint targets it returns.
+
+    Every joint has one owner. The controller owns the joints it targets. When it sets
+    `allow_passthrough`, the caller owns the rest of the robot's `passthrough_features` (the G1's arms
+    under a locomotion controller) and commands them directly. `action_features` is exactly the
+    controller's commands plus those direct joints, and `send_action` rejects an action holding any
+    other key before it writes anything: a whole-body controller (SONIC) takes no joint targets at all.
+
+    The controller computes outside the robot's `control_lock`, which only authorizes writes: a slow
+    step never holds off the commands that stop the robot. Its result is published only if the joints
+    did not change hands meanwhile, so `disconnect()`, `reset()` and a failure are final: a step still
+    in flight when they run is dropped when it returns, even long after.
+
+    What reaches the motors when something goes wrong:
+
+    - Lost input. A command value not sent again within the controller's `command_timeout_s` is
+      dropped, and the controller falls back to its neutral command (zero velocity, SONIC's neutral
+      token): the robot keeps balancing in place. Only controller commands refresh that deadline, a
+      direct joint target never extends a walking command. A step whose command ran out while it was
+      computing is not published.
+    - Lost feedback. A step is neither computed on nor published from a state older than the
+      controller's `feedback_timeout_s`. The session fails: the robot's `stop()` is published, and
+      nothing after it.
+    - Controller failure. An exception in a step, or targets that are nonfinite or incomplete, fail
+      the session the same way, before any of that step's targets is written.
+    - Invalid input. `send_action` rejects unknown keys and values that are not finite numbers, as a
+      whole: the last valid command and its deadline stay as they were.
+
+    A failed session stays failed: every call raises the original error until `disconnect()`.
+
+    The wrapper holds no robot state of its own: name, id, calibration and any attribute this class does
+    not define (cameras, embodiment, ...) resolve to the robot's, so calibrating through the wrapper is
+    calibrating the robot.
+
+    Args:
+        robot (`Robot`):
+            The robot to drive. It must implement `LowLevelControl`.
+        controller (`Controller`):
+            The controller driving it.
+        step_timeout_s (`float`, *optional*, defaults to 2.0):
+            How long `disconnect()` and `reset()` wait for a controller step in flight to return.
+        clock (`Callable[[], float]`, *optional*, defaults to `time.monotonic`):
+            The clock commands and feedback are aged with. It must be the one the robot stamps
+            `LowLevelState.received_at` with.
+    """
+
+    config_class = RobotConfig
+
+    def __init__(
+        self,
+        robot: Robot,
+        controller: Controller,
+        step_timeout_s: float = 2.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not isinstance(robot, LowLevelControl):
+            raise TypeError(f"{robot.name} does not expose the low-level control a controller needs")
+        if not (controller.command_timeout_s > 0 and controller.feedback_timeout_s > 0):
+            raise ValueError("Controller command_timeout_s and feedback_timeout_s must be positive")
+        self._joints = JointMap(robot.state_joint_names, robot.writable_joint_names, controller)
+        # Robot.__init__ is deliberately not called: it would give the wrapper its own calibration
+        # state, drifting from the robot's once calibrate() runs. __getattr__ delegates instead.
+        self.robot = robot
+        self.controller = controller
+        self.config = robot.config
+        mark_controlled(robot)
+        commands = dict(controller.action_features)
+        # The controller owns its targets, so a joint it drives is never open to direct commands.
+        direct = (
+            {
+                key: kind
+                for key, kind in robot.passthrough_features.items()
+                if key not in controller.target_joint_names
+            }
+            if controller.allow_passthrough
+            else {}
+        )
+        if shared := direct.keys() & commands.keys():
+            raise ValueError(f"Controller commands and direct joints share keys: {sorted(shared)}")
+        self._command_keys = frozenset(commands)
+        self._direct_keys = frozenset(direct)
+        # The one set of keys that both action_features advertises and send_action dispatches on.
+        self._action_features: dict[str, type] = {**direct, **commands}
+        # The last value of each command key in this session, and the time past which it is dropped.
+        # The thread reads a snapshot of the values still in force every tick.
+        self._command: dict[str, float] = {}
+        self._command_expiry: dict[str, float] = {}
+        self._clock = clock
+        # What the controller reports as its state (SONIC's token), as of the last published step.
+        self._controller_state: dict[str, float] = controller.observation_state()
+        # Counts the times the joints changed hands (connect, reset, failure, disconnect). A step
+        # computed under an older count is dropped instead of published.
+        self._generation = 0
+        # True from connect() to disconnect(): commands are only accepted in between.
+        self._session_open = False
+        self._controller_error: Exception | None = None
+        self._step_timeout_s = step_timeout_s
+        # Held while the controller computes, so reset() can wait for a step in flight.
+        self._stepping = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __str__(self) -> str:
+        return f"{self.robot} with {type(self.controller).__name__}"
+
+    def __getattr__(self, name: str) -> Any:
+        # Only called for attributes this instance lacks. `robot` itself is checked first, since
+        # __getattr__ also runs while __init__ has not set it yet.
+        robot = self.__dict__.get("robot")
+        if robot is None or name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(robot, name)
+
+    # Robot defines the three hold and recording attributes below, so __getattr__ never forwards
+    # them: under a controller they are the session's to answer, not the driver's.
+
+    @property
+    def supports_position_hold(self) -> bool:  # type: ignore[override]
+        """Whether sending the last command again holds the robot, which is the controller's to say.
+
+        Rollout then holds by re-sending it through `send_action`, which also keeps it from timing
+        out. It requires every action feature to be a `.pos` key (SONIC's token).
+        """
+        return self.controller.supports_position_hold
+
+    @property
+    def supports_command_hold(self) -> bool:  # type: ignore[override]
+        """False, whatever the driver supports: its own `hold()` would command joints the controller drives."""
+        return False
+
+    def hold(self) -> None:
+        raise NotImplementedError(
+            f"{self} has no hold() of its own. It is held by sending its last command again, which "
+            f"{type(self.controller).__name__} "
+            + ("supports" if self.supports_position_hold else "does not support")
+            + " (supports_position_hold)."
+        )
+
+    @property
+    def record_sent_action(self) -> bool:  # type: ignore[override]
+        """False: recording keeps the action as requested, in the units of `action_features`.
+
+        `send_action` returns only the keys of one update, with the direct joint targets as the driver
+        applied them (eased in on the G1), which is not a complete action in dataset units.
+        """
+        return False
+
+    @cached_property
+    def observation_features(self) -> dict[str, type | tuple]:
+        robot_ft = self.robot.observation_features
+        controller_features = self.controller.observation_features
+        if controller_features is None:
+            return robot_ft
+        # The controller's state replaces the robot's proprioception; camera frames (shape tuples) stay.
+        cameras = {key: value for key, value in robot_ft.items() if isinstance(value, tuple)}
+        return {**controller_features, **cameras}
+
+    @property
+    def action_features(self) -> dict[str, type]:
+        return dict(self._action_features)
+
+    @property
+    def is_connected(self) -> bool:
+        """True from `connect()` to `disconnect()`, while the robot itself is connected.
+
+        It stays True after a controller failure: the robot is still connected and has to be
+        disconnected. The failure shows in every other call, `connect()` included.
+        """
+        return self._session_open and self.robot.is_connected
+
+    @property
+    def is_calibrated(self) -> bool:
+        return self.robot.is_calibrated
+
+    def calibrate(self) -> None:
+        self.robot.calibrate()
+
+    def configure(self) -> None:
+        self.robot.configure()
+
+    def _gains(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        return (
+            self._joints.robot_parameter(self.controller.kp, "kp"),
+            self._joints.robot_parameter(self.controller.kd, "kd"),
+        )
+
+    def connect(self, calibrate: bool = True) -> None:
+        """Connect the robot with the controller's gains, ease into its home pose, then start the thread.
+
+        Every session starts from the controller's neutral command and an empty history: nothing sent
+        before this call, in this session or an earlier one, is replayed.
+
+        Connecting a robot whose controller is already running does nothing. When anything fails on
+        the way, the robot is disconnected again before the error propagates, so a failed call
+        leaves nothing acquired.
+
+        Raises:
+            RuntimeError: When the controller of this session has failed, which only `disconnect()`
+                clears, or when the thread of the previous session is still inside a step.
+        """
+        with self.robot.control_lock:
+            self._raise_if_failed()
+            if self._session_open:
+                return
+        if self._thread is not None:
+            if self._thread.is_alive():
+                raise RuntimeError(
+                    f"The controller thread of the previous session of {self} is still inside a step. "
+                    "Nothing it computes is published, but a new session cannot start before it returns."
+                )
+            self._thread = None
+        try:
+            self._start_session(calibrate)
+        except Exception as connect_error:
+            connect_error.add_note(f"while connecting {self}")
+            try:
+                self.disconnect()
+            except Exception as disconnect_error:
+                disconnect_error.add_note(f"while rolling back the connection of {self}")
+                raise ExceptionGroup(
+                    f"Failed to connect {self} and to fully roll back", [connect_error, disconnect_error]
+                ) from None
+            raise
+
+    def _start_session(self, calibrate: bool) -> None:
+        kp, kd = self._gains()
+        home = self._joints.robot_parameter(self.controller.default_angles, "default_angles")
+        if kp is not None and kd is not None:
+            self.robot.set_gains(kp, kd)
+        self.robot.connect(calibrate)
+        with self.robot.control_lock:
+            if home is not None:
+                self.robot.reset(default_positions=home)
+            self._clear_command()
+            self.controller.reset()
+            self._controller_state = self.controller.observation_state()
+            self._controller_error = None
+            self._generation += 1
+            self._session_open = True
+        # One event per session: a thread outliving its session can never be woken into the next one.
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._loop, args=(self._stop,), name=f"{self.name}-controller", daemon=True
+        )
+        self._thread.start()
+        logger.info(f"Controller thread started ({1.0 / self.controller.control_dt:.0f} Hz)")
+
+    def _raise_if_failed(self) -> None:
+        if self._controller_error is not None:
+            raise RuntimeError("Controller stopped; disconnect before restarting") from self._controller_error
+
+    def _clear_command(self) -> None:
+        self._command.clear()
+        self._command_expiry.clear()
+
+    def _command_in_force(self) -> tuple[dict[str, float], float]:
+        """The command values not yet timed out, and when the first of them will. Call with `control_lock` held."""
+        now = self._clock()
+        if expired := [key for key, expiry in self._command_expiry.items() if now > expiry]:
+            for key in expired:
+                del self._command[key], self._command_expiry[key]
+            logger.warning(
+                f"No {type(self.controller).__name__} command for {self.controller.command_timeout_s} s: "
+                f"dropped {len(expired)} value(s)"
+                + ("" if self._command else ", falling back to the neutral command")
+            )
+        return dict(self._command), min(self._command_expiry.values(), default=math.inf)
+
+    def _check_feedback(self, state: LowLevelState) -> None:
+        age = self._clock() - state.received_at
+        if age > self.controller.feedback_timeout_s:
+            raise TimeoutError(
+                f"Robot feedback is {age:.3f} s old, past the {self.controller.feedback_timeout_s} s "
+                f"{type(self.controller).__name__} tolerates"
+            )
+
+    def _require_session(self) -> None:
+        """Raise unless the controller is running. Call with `control_lock` held."""
+        self._raise_if_failed()
+        if not self._session_open:
+            raise DeviceNotConnectedError(f"{self} is not connected")
+
+    def _fail(self, error: Exception) -> None:
+        """Latch `error` and stop the robot. Call with `control_lock` held."""
+        # Latch and invalidate before stopping, so the fault is recorded even if the stop fails.
+        self._controller_error = error
+        self._generation += 1
+        self._stop.set()
+        try:
+            self.robot.stop()
+        except Exception:
+            logger.exception("Failed to stop the robot after controller failure")
+
+    def _loop(self, stop: threading.Event) -> None:
+        control_dt = self.controller.control_dt
+        kp, kd = self._gains()
+        ticks, since = 0, time.perf_counter()
+        while not stop.is_set():
+            start = time.perf_counter()
+            try:
+                published = self._tick(kp, kd)
+            except Exception as exc:
+                with self.robot.control_lock:
+                    if self._session_open and self._controller_error is None:
+                        self._fail(exc)
+                        logger.exception("Controller thread stopped")
+                    else:
+                        # The robot was already stopped: a late failure has nothing left to stop.
+                        logger.warning(f"Controller step failed after its session ended: {exc!r}")
+                return
+            if published:
+                ticks += 1
+                if start - since >= _RATE_LOG_PERIOD_S:
+                    logger.info(
+                        f"Controller rate: {ticks / (start - since):.1f} Hz (target {1.0 / control_dt:.1f} Hz)"
+                    )
+                    ticks, since = 0, start
+            stop.wait(max(0.0, control_dt - (time.perf_counter() - start)))
+
+    def _tick(self, kp: np.ndarray | None, kd: np.ndarray | None) -> bool:
+        """Run one controller step and publish its targets. Returns False when nothing was published."""
+        with self.robot.control_lock:
+            if self._controller_error is not None or not self._session_open:
+                return False
+            generation = self._generation
+            command, expires_at = self._command_in_force()
+        with self._stepping:
+            if generation != self._generation:
+                # reset() got in first: the controller it just cleared must not see the old command.
+                return False
+            state = self.robot.read_state()
+            if state is None:
+                return False
+            self._check_feedback(state)
+            targets = self._joints.targets(self.controller.run_step(command, self._joints.state(state)))
+            controller_state = self.controller.observation_state()
+        with self.robot.control_lock:
+            # The step ran without the lock. If the joints changed hands meanwhile (reset, failure,
+            # disconnect), its targets belong to a session that no longer drives them.
+            if generation != self._generation:
+                return False
+            # Time passed as well. Both ages are checked again here, so they hold however long the
+            # step took: a stalled controller cannot publish on an expired command or a stale state.
+            if self._clock() > expires_at:
+                return False
+            self._check_feedback(state)
+            self.robot.write_joint_targets(targets, kp=kp, kd=kd)
+            self._controller_state = controller_state
+        return True
+
+    def get_observation(self) -> RobotObservation:
+        """The robot's observation, or the controller's state and the camera frames when it declares one.
+
+        A controller with `observation_features` replaces the robot's proprioception, so exactly the
+        keys of this robot's `observation_features` are returned. The state is the one of the last
+        published step (the neutral one after a connect or a reset). Empty until the robot has one.
+        """
+        self._raise_if_failed()
+        obs = self.robot.get_observation()
+        with self.robot.control_lock:
+            self._raise_if_failed()
+            controller_state = dict(self._controller_state)
+        if not obs or self.controller.observation_features is None:
+            return obs
+        cameras = {key: obs[key] for key in self.observation_features if key not in controller_state}
+        return {**controller_state, **cameras}
+
+    def _split(self, action: RobotAction) -> tuple[RobotAction, RobotAction]:
+        """Split `action` into the controller's command and the direct joint targets, or raise."""
+        if unknown := [key for key in action if key not in self._action_features]:
+            raise ValueError(
+                f"{self} does not accept {unknown}: its action features are the commands of "
+                f"{type(self.controller).__name__}"
+                + (" and the joints it leaves to the caller" if self._direct_keys else "")
+            )
+        values: dict[str, float] = {}
+        invalid = []
+        for key, value in action.items():
+            if value is None:
+                continue
+            try:
+                values[key] = float(value)
+            except (TypeError, ValueError):
+                invalid.append(key)
+            else:
+                if isinstance(value, (str, bytes)) or not math.isfinite(values[key]):
+                    invalid.append(key)
+        if invalid:
+            raise ValueError(f"{self} was sent values that are not finite numbers for {invalid}")
+        command = {key: value for key, value in values.items() if key in self._command_keys}
+        if self.controller.requires_complete_action and command and len(command) < len(self._command_keys):
+            raise ValueError(
+                f"{type(self.controller).__name__} takes its {len(self._command_keys)} command values "
+                f"together, but this action holds {len(command)} of them"
+            )
+        direct = {key: value for key, value in values.items() if key in self._direct_keys}
+        return command, direct
+
+    def send_action(self, action: RobotAction) -> RobotAction:
+        """Update the controller's command, and send the direct joint targets in `action` to the robot.
+
+        The action is checked against `action_features` first: one key outside them rejects the whole
+        update, leaving the command and the motors untouched, and so does a partial command for a
+        controller that takes its command whole (SONIC's token). Other controllers keep the last value
+        of a key the action leaves out. Values must be finite numbers, `None` standing for "no reading".
+        Without direct joints nothing is written, which would only repeat the thread's last targets.
+
+        Each command value stays in force for the controller's `command_timeout_s`, counted from here.
+        Direct joint targets do not refresh it.
+
+        Returns:
+            The command as accepted, with the direct targets as the robot applied them.
+        """
+        with self.robot.control_lock:
+            self._require_session()
+            command, direct = self._split(action)
+            accepted = self.robot.send_action(direct) if direct else {}
+            self._command.update(command)
+            expiry = self._clock() + self.controller.command_timeout_s
+            self._command_expiry.update(dict.fromkeys(command, expiry))
+            return {**command, **accepted}
+
+    def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
+        """Move to the controller's home pose (or `default_positions`), then start over from its neutral command.
+
+        A step in flight is invalidated, then waited for, before anything moves: the controller is
+        never cleared while it computes, and what it computed before the reset is not published after
+        it. The last command and the controller's history are both dropped, so the next tick runs the
+        neutral command.
+
+        Raises:
+            RuntimeError: When the step in flight does not return within `step_timeout_s`. The robot is
+                stopped and the session failed, as for any controller failure.
+        """
+        if default_positions is None:
+            default_positions = self._joints.robot_parameter(self.controller.default_angles, "default_angles")
+        with self.robot.control_lock:
+            self._require_session()
+            self._generation += 1
+            if not self._stepping.acquire(timeout=self._step_timeout_s):
+                self._fail(TimeoutError(f"Controller step still running after {self._step_timeout_s} s"))
+                self._raise_if_failed()
+            try:
+                self.robot.reset(control_dt=control_dt, default_positions=default_positions)
+                self._clear_command()
+                self.controller.reset()
+                self._controller_state = self.controller.observation_state()
+            finally:
+                self._stepping.release()
+
+    def disconnect(self) -> None:
+        """End the session, stop the controller thread, then disconnect the robot.
+
+        The session ends first, under the lock that authorizes writes: from then on neither a step in
+        flight nor a queued `send_action` can reach the motors, so the robot's own shutdown command is
+        the last one published. The thread is then given `step_timeout_s` to return.
+
+        Raises:
+            TimeoutError: When the thread is still inside a step after the robot is disconnected. The
+                thread is kept, and `connect()` refuses to start a new session until it returns.
+        """
+        with self.robot.control_lock:
+            self._session_open = False
+            self._generation += 1
+            self._controller_error = None
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=self._step_timeout_s)
+            if not thread.is_alive():
+                self._thread = None
+        self.robot.disconnect()
+        if self._thread is not None:
+            raise TimeoutError(
+                f"The controller thread of {self} did not stop within {self._step_timeout_s} s. "
+                "The robot is disconnected and nothing the thread computes will be published."
+            )

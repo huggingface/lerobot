@@ -33,6 +33,9 @@ class BiYamFollowerConfig(RobotConfig):
             suffix, so calibrate with the same `id` used for control.
         calibration_dir (`pathlib.Path | None`, *optional*):
             Directory of the gripper calibration files.
+        controller (`lerobot.controllers.configs.ControllerConfig | None`, *optional*):
+            The controller driving the robot's joints (`--robot.controller.type=...`), if any.
+            The robot must expose `LowLevelControl` (see `lerobot.controllers`).
         left_arm_config (`YamFollowerConfig`):
             Settings of the left arm.
         right_arm_config (`YamFollowerConfig`):

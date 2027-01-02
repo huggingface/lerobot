@@ -26,6 +26,19 @@ logger = logging.getLogger(__name__)
 
 
 def make_robot_from_config(config: RobotConfig) -> Robot:
+    """Build the robot `config` describes, run by the controller it selects (`--robot.controller.type=...`), if any."""
+    from lerobot.controllers import ControlledRobot, controller_config_from_legacy_name, make_controller
+
+    if isinstance(config.controller, str):
+        # Only reached by a config class that skips RobotConfig.__post_init__.
+        config.controller = controller_config_from_legacy_name(config.controller)
+    robot = _make_robot(config)
+    if config.controller is None:
+        return robot
+    return ControlledRobot(robot, make_controller(config.controller))
+
+
+def _make_robot(config: RobotConfig) -> Robot:
     # TODO(Steven): Consider just using the make_device_from_device_class for all types
     if config.type == "sim":
         from .sim_robot import SimRobot
