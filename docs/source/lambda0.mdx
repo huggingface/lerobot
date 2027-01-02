@@ -16,6 +16,15 @@ Do not install OpenLambda's pinned training environment into this environment: i
 
 ## Convert a checkpoint
 
+Portable checkpoints with weights, both processors, and tokenizer assets are available on the Hub:
+
+| Checkpoint                                                                                                      | Scope                                                                  |
+| --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| [SIMPLE bend_pick](https://huggingface.co/lambda-humanoid/lerobot-lambda0-simple-bend-pick)                     | One SIMPLE task; state/action widths 32/36                             |
+| [HUMANO Joint bread-to-tray](https://huggingface.co/lambda-humanoid/lerobot-lambda0-humano-joint-bread-to-tray) | Joint weights with one task's normalization; state/action widths 46/78 |
+
+Pass the Hub ID to `Lambda0Policy.from_pretrained` and `make_pre_post_processors(..., pretrained_path=repo_id)`. Each model card records the source revision, parity check, benchmark attribution, and license information. Other tasks require their corresponding normalization statistics.
+
 Original OpenLambda weights are not LeRobot policy checkpoints. Convert them once, supplying the normalization file, action-space ID and embodiment ID explicitly. A SIMPLE example:
 
 ```bash
