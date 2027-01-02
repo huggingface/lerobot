@@ -37,6 +37,8 @@ This is a Gaussian Actor policy (Gaussian policy with a tanh squash) — the pol
 [WALL-OSS](https://huggingface.co/papers/2509.11766) is an open-source foundation model for embodied intelligence from XSquare Robot. Built on Qwen2.5-VL, it uses a tightly-coupled multimodal architecture with flow matching to unify semantic reasoning and high-frequency action generation for cross-embodiment control.
 {% elif model_name == "wall_oss_05" %}
 [Wall-OSS-0.5](https://huggingface.co/x-square-robot/wall-oss-0.5) is XSquare Robot's 4B deployment VLA. This policy preserves its released 26D continuous-flow contract.
+{% elif model_name == "lambda0" %}
+Lambda0 combines Qwen3.5 with a layerwise flow-matching action expert for humanoid loco-manipulation.
 {% elif model_name == "xvla" %}
 [X-VLA](https://huggingface.co/papers/2510.10274) is a soft-prompted, flow-matching Vision-Language-Action framework that treats each robot or hardware setup as a "task" encoded with a small set of learnable Soft Prompt embeddings, letting a single model reconcile diverse robot morphologies, sensors, and action spaces.
 {% elif model_name == "evo1" %}
@@ -111,6 +113,7 @@ This policy has been trained and pushed to the Hub using [LeRobot](https://githu
   "eo1": "eo1",
   "groot": "groot",
   "xvla": "xvla",
+  "lambda0": "lambda0",
   "multi_task_dit": "multi_task_dit",
   "wall_x": "walloss",
   "wall_oss_05": "wall_oss_05",

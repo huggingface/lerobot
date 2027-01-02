@@ -97,6 +97,8 @@
     title: EVO1
   - local: groot
     title: NVIDIA GR00T
+  - local: lambda0
+    title: Lambda0
   - local: xvla
     title: X-VLA
   - local: multi_task_dit

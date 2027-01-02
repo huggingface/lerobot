@@ -1,0 +1,125 @@
+# Lambda0
+
+[Lambda0 (λ₀)](https://arxiv.org/abs/2610.18950) combines a Qwen3.5 vision-language backbone with a layerwise flow-matching action expert for humanoid loco-manipulation. This integration adapts [OpenLambda](https://github.com/LambdaHumanoid/openlambda) at `fc4afcf83a88c78ccb9ec96a010e63a1ccdeeeeb`, retaining its action heads, state discretization, and checkpoint normalization.
+
+The initial integration supports one explicitly selected embodiment and normalization dataset per policy. It provides checkpoint conversion, fine-tuning, batched action-chunk prediction, and queued single-action inference. It does not implement the OpenLambda human-data pretraining pipeline or a SONIC controller.
+
+## Installation
+
+Use Python 3.12 or later and LeRobot's dependencies:
+
+```bash
+pip install -e '.[lambda0,training]'
+```
+
+Do not install OpenLambda's pinned training environment into this environment: its Torch, NumPy, and Transformers pins differ from LeRobot. The integration uses native Transformers Qwen3.5 and includes the attributed Lambda0 action modules. Optional optimized Qwen kernels are not required for correctness.
+
+## Convert a checkpoint
+
+Original OpenLambda weights are not LeRobot policy checkpoints. Convert them once, supplying the normalization file, action-space ID and embodiment ID explicitly. A SIMPLE example:
+
+```bash
+# Download a complete checkpoint subdirectory, including tokenizer and data_bundle.
+hf download lambda-humanoid/lambda0-simple-checkpoints \
+  --revision fad62db1e14d88ea363a0c69bf3463f8b5c9e89e \
+  --include 'bend_pick/*' --local-dir lambda0-original
+
+python -m lerobot.policies.lambda0.convert_lambda0 \
+  --checkpoint lambda0-original/bend_pick \
+  --normalization lambda0-original/bend_pick/data_bundle/stats/psi_simple_task_01.json \
+  --action-space-id 3 --embodiment-id 7 \
+  --source-repo-id lambda-humanoid/lambda0-simple-checkpoints \
+  --source-revision fad62db1e14d88ea363a0c69bf3463f8b5c9e89e \
+  --camera-key observation.images.ego \
+  --output lambda0-lerobot-bend-pick
+```
+
+For networks that cannot reach Hugging Face directly, set `HF_ENDPOINT=https://hf-mirror.com` for downloads. Verify the pinned revision and SHA-256 of the weights.
+
+The output contains weights, a LeRobot policy config, both processor pipelines, exact normalization statistics, and local Qwen tokenizer/image-processor assets. It can be moved and reloaded without the original checkpoint directory. `--camera-key` may be repeated: the first camera is the main view and the remaining cameras are auxiliary views. All configured cameras must be present; a missing main camera is an error.
+
+| Embodiment                 | Action-space ID | State width | Action width |
+| -------------------------- | --------------: | ----------: | -----------: |
+| G1 / SONIC / Revo2         |               2 |          44 |           76 |
+| SIMPLE G1                  |               3 |          32 |           36 |
+| G1 / SONIC / Dex3 (HUMANO) |               5 |          46 |           78 |
+
+An action-space ID selects the representation. An embodiment ID selects a learned soft-prompt row; the two IDs are not interchangeable. HUMANO checkpoint training metadata identifies the appropriate embodiment. Preserve the original state and action channel order; the SONIC latent channels are not direct joint targets.
+
+## Inference
+
+```python
+import torch
+from lerobot.policies import make_pre_post_processors
+from lerobot.policies.lambda0.modeling_lambda0 import Lambda0Policy
+
+path = "lambda0-lerobot-bend-pick"
+policy = Lambda0Policy.from_pretrained(path, strict=True).to("cuda").eval()
+policy.config.device = "cuda"
+preprocessor, postprocessor = make_pre_post_processors(
+    policy.config,
+    pretrained_path=path,
+    preprocessor_overrides={"device_processor": {"device": "cuda"}},
+)
+
+# Replace with actual RGB observations and state in the checkpoint's channel order.
+batch = preprocessor({
+    "observation.images.ego": torch.zeros(1, 3, 224, 224),
+    "observation.state": torch.zeros(1, 32),
+    "task": ["bend to pick up the cracker box"],
+})
+actions = postprocessor(policy.predict_action_chunk(batch))  # (1, 50, 36), physical units
+policy.reset()  # call at each episode boundary when using select_action
+```
+
+The model always predicts **50 frames**. `n_action_steps` controls how many queued actions are executed before replanning; it does not change the model horizon. SIMPLE's released AMO setup uses 50 execution steps, while the decoupled WBC setup uses 20. Keep simulator adapters responsible for their own returned/execution horizon.
+
+`predict_action_chunk(..., noise=...)` accepts finite initial noise shaped `(B, 50, max_action_dim)`, where `max_action_dim` is the internal width across checkpoint action heads. The returned action width is the selected embodiment's actual width. Without explicit noise, PyTorch's random generator advances normally.
+
+## Fine-tuning
+
+Use a LeRobotDataset with matching state/action order, camera names, task instructions, and sampling frequency. For new data, generate compatible train-split statistics using OpenLambda's data preparation and convert with those statistics; generic dataset quantiles do not encode all release-specific small-span behavior.
+
+```bash
+lerobot-train \
+  --policy.path=lambda0-lerobot-bend-pick \
+  --dataset.repo_id=<your-namespace>/<compatible-dataset> \
+  --policy.device=cuda \
+  --policy.push_to_hub=false \
+  --batch_size=1 --num_workers=0 --steps=10 \
+  --save_freq=10 --env_eval_freq=0 \
+  --output_dir=outputs/lambda0-smoke
+```
+
+This command is a template for a compatible dataset, not a claim that arbitrary robot data is supported. The initial integration is intended for checkpoint fine-tuning. `--policy.type=lambda0` without a complete nested architecture and processor/statistics configuration is rejected.
+
+The input processor normalizes state/actions without clipping, discretizes normalized state into the released 256-bin text representation, tokenizes the instruction/images, and pads internal tensors with explicit masks. The output processor reverses the same affine transform. It serializes the statistics with the pipelines, avoiding reliance on local data paths.
+
+By default, episode-ending frames repeat the last action and remain supervised, matching OpenLambda. Set `--policy.supervise_terminal_padding=false` to exclude `pad.time.action` from the loss; this changes training semantics and should be evaluated separately. Dimension padding and RTC training-prefix masks always remain excluded. Fine-tuning defaults retain all trainable VLM parameters; `freeze_vlm` is an explicit ablation. The default optimizer follows the released post-training AdamW settings. Full recipe reproduction additionally requires the appropriate schedule, EMA, data sampling, training duration, and evaluation configuration; the smoke command does not reproduce published training.
+
+To publish a verified trained checkpoint, use `--policy.repo_id=<namespace>/<repo> --policy.push_to_hub=true`, or upload its complete `pretrained_model/` directory. Include a model card with source revisions, action contracts, training settings, actual evaluation results, and limitations.
+
+## Validation and current evaluation scope
+
+Run the CPU contract tests (a reduced native Qwen3.5 plus the real action expert):
+
+```bash
+pytest -q tests/policies/lambda0/test_lambda0.py
+```
+
+The opt-in `test_lambda0_original_vs_lerobot.py` independently loads original and converted weights, compares complete preprocessor tensors, and checks normalized and physical actions with fixed noise. It requires the pinned OpenLambda source to be importable as `lambda0`, CUDA, and these environment variables:
+
+```bash
+export LAMBDA0_ORIGINAL_CHECKPOINT=/path/to/original
+export LAMBDA0_CONVERTED_CHECKPOINT=/path/to/converted
+export LAMBDA0_OBSERVATION=/path/to/observation.npz
+pytest -q -s tests/policies/lambda0/test_lambda0_original_vs_lerobot.py
+```
+
+The observation NPZ stores `state`, scalar string `instruction`, and RGB `image` (or a PNG with the same filename stem). Reference and adapted models share pinned inputs and weights, not model instances. The reference source is needed only for this opt-in validation, not normal installation or inference.
+
+**Integration status:** SIMPLE/HUMANO are not yet exposed as LeRobot benchmark environments by this change. Published OpenLambda/StarVLA success rates are external reference results and are not LeRobot scores. A reproducible benchmark entry point and public converted checkpoint are still required before this integration satisfies the in-tree policy submission checklist. No new success-rate result is claimed here.
+
+## Citation
+
+See [the policy reference](./policy_lambda0_README) for the paper and BibTeX.
