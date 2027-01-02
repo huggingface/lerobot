@@ -1293,6 +1293,42 @@ def test_stream_copy_declines_open_gop_keyframes(tmp_path):
     assert not output_path.exists()
 
 
+@require_h264
+def test_stream_copy_preserves_source_time_base(tmp_path):
+    """The stream-copied file keeps the source time base so it can be concatenated with the original."""
+    from fractions import Fraction
+
+    import av
+    import numpy as np
+
+    fps = 30
+    src_path = tmp_path / "src.mp4"
+    with av.open(str(src_path), mode="w") as container:
+        stream = container.add_stream("libx264", rate=fps)
+        stream.width = stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        stream.codec_context.time_base = Fraction(1, 15360)
+        stream.codec_context.gop_size = 10
+        stream.codec_context.options = {"bf": "0", "sc_threshold": "0"}
+        for i in range(30):
+            frame = av.VideoFrame.from_ndarray(np.full((64, 64, 3), i * 8, dtype=np.uint8), format="rgb24")
+            frame.pts = i * 512
+            frame.time_base = Fraction(1, 15360)
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+
+    with av.open(str(src_path)) as container:
+        src_time_base = container.streams.video[0].time_base
+
+    out_path = tmp_path / "out.mp4"
+    assert _try_keep_episodes_from_video_by_stream_copy(src_path, out_path, [(10, 20)], fps)
+
+    with av.open(str(out_path)) as container:
+        assert container.streams.video[0].time_base == src_time_base
+
+
 def test_split_all_episodes_assigned(sample_dataset, tmp_path):
     """Test that all episodes can be explicitly assigned to splits."""
     splits = {

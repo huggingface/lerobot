@@ -723,6 +723,9 @@ def _try_keep_episodes_from_video_by_stream_copy(
         # `opaque` copies codec parameters without looking up an encoder named after the input's
         # decoder, which does not exist for e.g. AV1 decoded by libdav1d.
         v_out = out_container.add_stream_from_template(v_in, opaque=True)
+        # The template does not carry the time base; without this the MP4 muxer defaults to 1/90000,
+        # which breaks concatenating the result with files that keep the source time base.
+        v_out.time_base = v_in.time_base
 
         segment_idx = 0
         packet_idx = 0
