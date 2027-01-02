@@ -21,6 +21,8 @@ training, and the tower runs under bfloat16 autocast at inference only. Both are
 that must not leak into the training path, so that is what these assert.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -142,14 +144,14 @@ def test_mixed_shapes_fall_back_to_one_call_per_camera():
     assert harness.paligemma_with_expert.call_batch_sizes == [1, 1]
 
 
-def _autocast_stub(precision: str, *, training: bool) -> torch.nn.Module:
+def _autocast_stub(precision: torch.dtype, *, training: bool) -> torch.nn.Module:
     stub = torch.nn.Module()
     stub.precision = precision
     stub.train(training)
     return stub
 
 
-@pytest.mark.parametrize("precision", ["float32", "bfloat16"])
+@pytest.mark.parametrize("precision", [torch.float32, torch.bfloat16])
 def test_autocast_is_off_during_training(precision):
     # Training numerics must not change: the float32 pin on the vision path exists so optimizer
     # state never sees a parameter dtype change.
@@ -161,15 +163,57 @@ def test_autocast_is_off_during_training(precision):
 
 def test_autocast_is_off_for_a_float32_checkpoint():
     # Asking for float32 should get float32, not a silently faster and less exact vision tower.
-    stub = _autocast_stub("float32", training=False)
+    stub = _autocast_stub(torch.float32, training=False)
     image = torch.zeros(1, 3, 4, 4)
 
     assert PaliGemmaWithExpertModel._vision_autocast(stub, image) is False  # noqa: SLF001
 
 
 def test_autocast_is_off_on_cpu():
-    stub = _autocast_stub("bfloat16", training=False)
+    stub = _autocast_stub(torch.bfloat16, training=False)
     image = torch.zeros(1, 3, 4, 4)
+
+    assert PaliGemmaWithExpertModel._vision_autocast(stub, image) is False  # noqa: SLF001
+
+
+@pytest.mark.parametrize("device_type", ["xpu", "mps"])
+def test_autocast_is_not_pinned_to_cuda(device_type):
+    # The tower used to autocast only on CUDA, so every other accelerator silently ran it in
+    # float32 -- slower, with no warning, on hardware that supports bfloat16 natively.
+    if not torch.amp.is_autocast_available(device_type):
+        pytest.skip(f"no {device_type} autocast in this torch build")
+    stub = _autocast_stub(torch.bfloat16, training=False)
+    image = SimpleNamespace(device=torch.device(device_type))
+
+    assert PaliGemmaWithExpertModel._vision_autocast(stub, image) is True  # noqa: SLF001
+
+
+def test_an_enclosing_autocast_does_not_leak_into_a_float32_tower():
+    # Training under `accelerator.autocast()` and `use_amp` inference wrap the whole policy call
+    # in autocast. The tower's float32 pin has to hold inside that too, so a run that asked for
+    # float32 gets float32 -- not whatever the enclosing context picked.
+    seen = {}
+
+    def get_image_features(image):
+        seen["autocast"] = torch.is_autocast_enabled(image.device.type)
+        return SimpleNamespace(pooler_output=image.flatten(1))
+
+    stub = _autocast_stub(torch.float32, training=True)
+    stub.paligemma = SimpleNamespace(model=SimpleNamespace(get_image_features=get_image_features))
+    stub._vision_autocast = PaliGemmaWithExpertModel._vision_autocast.__get__(stub)  # noqa: SLF001
+    image = torch.zeros(1, 3, 4, 4)
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        PaliGemmaWithExpertModel.embed_image(stub, image)
+
+    assert seen["autocast"] is False
+
+
+def test_autocast_is_off_for_a_backend_that_does_not_support_it():
+    # ``torch.autocast`` raises for such a backend even when disabled, so the decision has to be
+    # taken before the context manager is built.
+    stub = _autocast_stub(torch.bfloat16, training=False)
+    image = SimpleNamespace(device=torch.device("meta"))
 
     assert PaliGemmaWithExpertModel._vision_autocast(stub, image) is False  # noqa: SLF001
 
@@ -181,7 +225,7 @@ def test_autocast_is_enabled_for_bfloat16_inference_on_cuda():
     inference = _autocast_stub(torch.bfloat16, training=False)
     assert PaliGemmaWithExpertModel._vision_autocast(inference, image) is True  # noqa: SLF001
 
-    training = _autocast_stub("bfloat16", training=True)
+    training = _autocast_stub(torch.bfloat16, training=True)
     assert PaliGemmaWithExpertModel._vision_autocast(training, image) is False  # noqa: SLF001
 
 
