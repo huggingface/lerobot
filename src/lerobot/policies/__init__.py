@@ -50,6 +50,7 @@ from .gaussian_actor.modeling_gaussian_actor import (
     orthogonal_init,
 )
 from .groot.configuration_groot import GrootConfig as GrootConfig
+from .lambda0.configuration_lambda0 import Lambda0Config as Lambda0Config
 from .lawam.configuration_lawam import LaWAMConfig as LaWAMConfig
 from .lingbot_va.configuration_lingbot_va import LingBotVAConfig as LingBotVAConfig
 from .lingbot_vla_v2.configuration_lingbot_vla_v2 import LingbotVLAV2Config as LingbotVLAV2Config
@@ -88,6 +89,7 @@ from .xvla.processor_xvla import make_xvla_libero_pre_post_processors
 # gaussian_actor.modeling_gaussian_actor.MLP (exported), vqbet.modeling_vqbet.MLP, vla_jepa.world_model.MLP.
 
 __all__ = [
+    "Lambda0Config",
     # Configuration classes
     "ACTConfig",
     "Cosmos3Config",
