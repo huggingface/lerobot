@@ -33,7 +33,7 @@ from lerobot.configs import VIDEO_ENCODER_INFO_KEYS
 from lerobot.datasets.aggregate import aggregate_datasets, merge_video_feature_info_for_aggregate
 from lerobot.datasets.feature_utils import features_equal_for_merge
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.datasets.utils import EPISODES_DIR
+from lerobot.datasets.utils import DEFAULT_EPISODES_PATH, EPISODES_DIR
 from tests.fixtures.constants import (
     DUMMY_CAMERA_FEATURES_WITH_DEPTH,
     DUMMY_DEPTH_FEATURES,
@@ -972,6 +972,59 @@ def test_aggregate_already_merged_dataset(tmp_path, lerobot_dataset_factory):
 
     # This would raise FileNotFoundError before the fix
     assert_dataset_iteration_works(ds_abc)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2], ids=["next_chunk", "next_file"])
+def test_reaggregate_rotated_episode_metadata(tmp_path, monkeypatch, chunk_size):
+    """A second merge must find every episode even when the first merge rotated metadata only."""
+    for name in ("a", "b", "c"):
+        ds = LeRobotDataset.create(
+            repo_id=f"local/{name}",
+            root=tmp_path / name,
+            fps=10,
+            features={"observation.state": {"dtype": "float32", "shape": (2,), "names": ["x", "y"]}},
+            use_videos=False,
+        )
+        for i in range(4):
+            ds.add_frame({"observation.state": torch.tensor([i, -i], dtype=torch.float32), "task": name})
+        ds.save_episode()
+        ds.finalize()
+
+    # Make only the metadata shards rotate. The second merge should pack them back into one.
+    with monkeypatch.context() as limits:
+        limits.setattr("lerobot.datasets.aggregate.DEFAULT_DATA_FILE_SIZE_IN_MB", 0.001)
+        limits.setattr("lerobot.datasets.aggregate.DEFAULT_CHUNK_SIZE", chunk_size)
+        aggregate_datasets(
+            repo_ids=["local/a", "local/b"],
+            roots=[tmp_path / "a", tmp_path / "b"],
+            aggr_repo_id="local/ab",
+            aggr_root=tmp_path / "ab",
+            data_files_size_in_mb=100,
+            chunk_size=chunk_size,
+        )
+    next_chunk, next_file = divmod(1, chunk_size)
+    second_shard = DEFAULT_EPISODES_PATH.format(chunk_index=next_chunk, file_index=next_file)
+    assert (tmp_path / "ab" / second_shard).is_file()
+
+    aggregate_datasets(
+        repo_ids=["local/ab", "local/c"],
+        roots=[tmp_path / "ab", tmp_path / "c"],
+        aggr_repo_id="local/abc",
+        aggr_root=tmp_path / "abc",
+    )
+
+    for name, count, shards in (("abc", 3, 1), ("ab", 2, 2)):
+        root = tmp_path / name
+        files = sorted((root / EPISODES_DIR).rglob("*.parquet"))
+        assert len(files) == shards
+        episode_indices = []
+        for path in files:
+            rows = pd.read_parquet(path)
+            episode_indices.extend(rows["episode_index"])
+            locations = rows[["meta/episodes/chunk_index", "meta/episodes/file_index"]].drop_duplicates()
+            for chunk, file in locations.itertuples(index=False, name=None):
+                assert root / DEFAULT_EPISODES_PATH.format(chunk_index=chunk, file_index=file) == path
+        assert episode_indices == list(range(count))
 
 
 def test_aggregate_updates_per_episode_stats(tmp_path):

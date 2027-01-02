@@ -197,6 +197,11 @@ def update_data_df(
     return df
 
 
+def _set_episode_location(df: pd.DataFrame, idx: IndexState) -> None:
+    df["meta/episodes/chunk_index"] = idx["chunk"]
+    df["meta/episodes/file_index"] = idx["file"]
+
+
 def update_meta_data(
     df: pd.DataFrame,
     dst_meta: LeRobotDatasetMetadata,
@@ -223,8 +228,8 @@ def update_meta_data(
         pd.DataFrame: Updated DataFrame with adjusted indices and timestamps.
     """
 
-    df["meta/episodes/chunk_index"] = df["meta/episodes/chunk_index"] + meta_idx["chunk"]
-    df["meta/episodes/file_index"] = df["meta/episodes/file_index"] + meta_idx["file"]
+    # Different source files can be packed into the same destination file.
+    _set_episode_location(df, meta_idx)
 
     # Update data file indices using source-to-destination mapping
     # This is critical for handling datasets that are already results of a merge
@@ -797,6 +802,9 @@ def append_or_create_parquet_file(
         dst_chunk, dst_file = idx["chunk"], idx["file"]
         new_path = aggr_root / default_path.format(chunk_index=dst_chunk, file_index=dst_file)
         new_path.parent.mkdir(parents=True, exist_ok=True)
+        if default_path == DEFAULT_EPISODES_PATH:
+            # Rotation changes the location selected when these rows were reindexed.
+            _set_episode_location(df, idx)
         final_df = df
         target_path = new_path
     else:
