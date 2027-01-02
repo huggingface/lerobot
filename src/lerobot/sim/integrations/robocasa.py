@@ -117,12 +117,17 @@ def convert_action(flat_action: np.ndarray) -> dict[str, Any]:
 
     Layout: base_motion(4) + control_mode(1) + ee_pos(3) + ee_rot(3) + gripper(1)
     """
+    action = np.asarray(flat_action)
+    if action.ndim != 1 or action.shape[0] != ACTION_DIM:
+        raise ValueError(
+            f"Expected 1-D action of shape ({ACTION_DIM},), got shape {action.shape} with ndim={action.ndim}."
+        )
     return {
-        "action.base_motion": flat_action[0:4],
-        "action.control_mode": flat_action[4:5],
-        "action.end_effector_position": flat_action[5:8],
-        "action.end_effector_rotation": flat_action[8:11],
-        "action.gripper_close": flat_action[11:12],
+        "action.base_motion": action[0:4],
+        "action.control_mode": action[4:5],
+        "action.end_effector_position": action[5:8],
+        "action.end_effector_rotation": action[8:11],
+        "action.gripper_close": action[11:12],
     }
 
 
@@ -224,15 +229,20 @@ class RoboCasaEnv(gym.Env):
         # (only None/"all"/"pretrain"/"target" are valid). Always pass a
         # valid value so we don't hit that default. Extra kwargs are
         # forwarded to the underlying kitchen env via create_env/robosuite.make.
-        self._env = RoboCasaGymEnv(
+        env = RoboCasaGymEnv(
             env_name=self.task,
             camera_widths=self.observation_width,
             camera_heights=self.observation_height,
             split=self.split if self.split is not None else "all",
             obj_registries=self.obj_registries,
         )
+        try:
+            ep_meta = env.env.get_ep_meta()
+        except BaseException:
+            env.close()
+            raise
 
-        ep_meta = self._env.env.get_ep_meta()
+        self._env = env
         self.task_description = ep_meta.get("lang", self.task)
 
     def _format_raw_obs(self, raw_obs: dict) -> RobotObservation:
@@ -284,13 +294,16 @@ class RoboCasaEnv(gym.Env):
     def step(self, action: np.ndarray) -> tuple[RobotObservation, float, bool, bool, dict[str, Any]]:
         self._ensure_env()
         assert self._env is not None
-        if action.ndim != 1:
+        action_arr = np.asarray(action)
+        if action_arr.ndim != 1:
             raise ValueError(
                 f"Expected action to be 1-D (shape (action_dim,)), "
-                f"but got shape {action.shape} with ndim={action.ndim}"
+                f"but got shape {action_arr.shape} with ndim={action_arr.ndim}"
             )
+        if action_arr.shape[0] != ACTION_DIM:
+            raise ValueError(f"Expected action with shape ({ACTION_DIM},), but got shape {action_arr.shape}")
 
-        action_dict = convert_action(action)
+        action_dict = convert_action(action_arr)
         raw_obs, reward, done, truncated, info = self._env.step(action_dict)
 
         is_success = bool(info.get("success", False))
@@ -309,7 +322,10 @@ class RoboCasaEnv(gym.Env):
 
     def close(self):
         if self._env is not None:
-            self._env.close()
+            try:
+                self._env.close()
+            finally:
+                self._env = None
 
 
 def _make_env_fns(
@@ -371,7 +387,7 @@ def env_fns(
         `pretrain300`), which auto-expands to the upstream task list and
         auto-sets the dataset `split` ("target" or "pretrain").
     """
-    if not isinstance(n_envs, int) or n_envs <= 0:
+    if isinstance(n_envs, bool) or not isinstance(n_envs, int) or n_envs <= 0:
         raise ValueError(f"n_envs must be a positive int; got {n_envs}.")
 
     gym_kwargs = dict(gym_kwargs or {})
@@ -382,6 +398,18 @@ def env_fns(
     visualization_width = gym_kwargs.pop("visualization_width", 512)
     visualization_height = gym_kwargs.pop("visualization_height", 512)
     split = gym_kwargs.pop("split", None)
+    kwarg_episode_length = gym_kwargs.pop("episode_length", None)
+    if kwarg_episode_length is not None:
+        if episode_length is not None and episode_length != kwarg_episode_length:
+            raise ValueError(
+                f"Conflicting episode_length values: episode_length={episode_length} and "
+                f"gym_kwargs['episode_length']={kwarg_episode_length}."
+            )
+        episode_length = kwarg_episode_length
+    if episode_length is not None and (
+        isinstance(episode_length, bool) or not isinstance(episode_length, int) or episode_length <= 0
+    ):
+        raise ValueError(f"episode_length must be a positive int; got {episode_length}.")
 
     camera_names = parse_camera_names(camera_name)
     task_names, group_split = _resolve_tasks(str(task))
