@@ -271,12 +271,16 @@ class TDMPCPolicy(PreTrainedPolicy):
         """
         # Initialize return and running discount factor.
         G, running_discount = 0, 1.0
+        # The sample standard deviation is undefined for a single Q estimator.
+        penalize_uncertainty = (
+            self.config.q_ensemble_size > 1 and self.config.uncertainty_regularizer_coeff > 0
+        )
         # Iterate over the actions in the trajectory to simulate the trajectory using the latent dynamics
         # model. Keep track of return.
         for t in range(actions.shape[0]):
             # We will compute the reward in a moment. First compute the uncertainty regularizer from eqn 4
             # of the FOWM paper.
-            if self.config.uncertainty_regularizer_coeff > 0:
+            if penalize_uncertainty:
                 regularization = -(
                     self.config.uncertainty_regularizer_coeff * self.model.Qs(z, actions[t]).std(0)
                 )
@@ -305,7 +309,7 @@ class TDMPCPolicy(PreTrainedPolicy):
         else:
             G += running_discount * torch.min(terminal_values, dim=0)[0]
         # Finally, also regularize the terminal value.
-        if self.config.uncertainty_regularizer_coeff > 0:
+        if penalize_uncertainty:
             G -= running_discount * self.config.uncertainty_regularizer_coeff * terminal_values.std(0)
         return G
 
