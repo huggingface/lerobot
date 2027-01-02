@@ -986,6 +986,114 @@ def test_add_features_preserves_existing_stats(sample_dataset, tmp_path):
         assert "std" in new_dataset.meta.stats[feature]
 
 
+@pytest.mark.parametrize(
+    "scalar_name,vector_name",
+    [("reward", "embedding"), ("image_quality", "embedding"), ("reward", "image_embedding")],
+)
+def test_add_features_computes_stats_for_new_features(sample_dataset, tmp_path, scalar_name, vector_name):
+    """Test that adding numeric features writes their stats, so normalizers do not skip them."""
+    num_frames = sample_dataset.meta.total_frames
+    reward_values = np.random.randn(num_frames, 1).astype(np.float32)
+    embedding_values = np.random.randn(num_frames, 3).astype(np.float32)
+
+    features = {
+        scalar_name: (reward_values, {"dtype": "float32", "shape": (1,), "names": None}),
+        vector_name: (embedding_values, {"dtype": "float32", "shape": (3,), "names": None}),
+    }
+
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version") as mock_get_safe_version,
+        patch("lerobot.datasets.dataset_metadata.snapshot_download") as mock_snapshot_download,
+    ):
+        mock_get_safe_version.return_value = "v3.0"
+        mock_snapshot_download.return_value = str(tmp_path / "with_features")
+
+        new_dataset = add_features(
+            dataset=sample_dataset,
+            features=features,
+            output_dir=tmp_path / "with_features",
+        )
+
+    stats = new_dataset.meta.stats
+    for name, values in [(scalar_name, reward_values), (vector_name, embedding_values)]:
+        assert name in stats
+        np.testing.assert_allclose(stats[name]["mean"], values.mean(axis=0), rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(stats[name]["std"], values.std(axis=0), rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(stats[name]["min"], values.min(axis=0))
+        np.testing.assert_allclose(stats[name]["max"], values.max(axis=0))
+        assert stats[name]["count"].item() == num_frames
+
+    # A later edit rebuilds stats from the per-episode metadata, so the new features must be in it.
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version") as mock_get_safe_version,
+        patch("lerobot.datasets.dataset_metadata.snapshot_download") as mock_snapshot_download,
+    ):
+        mock_get_safe_version.return_value = "v3.0"
+        mock_snapshot_download.return_value = str(tmp_path / "deleted")
+
+        reduced = delete_episodes(new_dataset, [0], output_dir=tmp_path / "deleted")
+
+    kept = np.asarray(new_dataset.hf_dataset["episode_index"]) != 0
+    for name, values in [(scalar_name, reward_values), (vector_name, embedding_values)]:
+        assert name in reduced.meta.stats
+        np.testing.assert_allclose(
+            reduced.meta.stats[name]["mean"], values[kept].mean(axis=0), rtol=1e-5, atol=1e-6
+        )
+        np.testing.assert_allclose(
+            reduced.meta.stats[name]["std"], values[kept].std(axis=0), rtol=1e-5, atol=1e-6
+        )
+        assert reduced.meta.stats[name]["count"].item() == kept.sum()
+
+
+def test_image_named_numeric_feature_can_be_recorded_and_merged(tmp_path):
+    """A numeric feature is not a picture just because its name contains "image"."""
+    features = {"image_quality": {"dtype": "float32", "shape": (1,), "names": None}}
+    datasets = []
+    for name in ("first", "second"):
+        dataset = LeRobotDataset.create(
+            repo_id=f"{DUMMY_REPO_ID}_{name}", fps=DEFAULT_FPS, root=tmp_path / name, features=features
+        )
+        for _ in range(2):
+            for _ in range(5):
+                dataset.add_frame({"image_quality": np.ones(1, dtype=np.float32), "task": "t"})
+            dataset.save_episode()
+        dataset.finalize()
+        datasets.append(dataset)
+
+    assert datasets[0].meta.stats["image_quality"]["count"].item() == 10
+
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version") as mock_get_safe_version,
+        patch("lerobot.datasets.dataset_metadata.snapshot_download") as mock_snapshot_download,
+    ):
+        mock_get_safe_version.return_value = "v3.0"
+        mock_snapshot_download.return_value = str(tmp_path / "merged")
+        merged = merge_datasets(datasets, output_repo_id="merged", output_dir=tmp_path / "merged")
+
+    assert merged.meta.stats["image_quality"]["count"].item() == 20
+
+
+def test_add_features_writes_no_stats_for_multidimensional_features(sample_dataset, tmp_path, caplog):
+    """Test that no stats are written where they would be computed with the wrong shape, with a warning."""
+    values = np.random.randn(sample_dataset.meta.total_frames, 2, 3).astype(np.float32)
+
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version") as mock_get_safe_version,
+        patch("lerobot.datasets.dataset_metadata.snapshot_download") as mock_snapshot_download,
+    ):
+        mock_get_safe_version.return_value = "v3.0"
+        mock_snapshot_download.return_value = str(tmp_path / "with_keypoints")
+
+        new_dataset = add_features(
+            dataset=sample_dataset,
+            features={"keypoints": (values, {"dtype": "float32", "shape": (2, 3), "names": None})},
+            output_dir=tmp_path / "with_keypoints",
+        )
+
+    assert "keypoints" not in new_dataset.meta.stats
+    assert "No stats computed for multi-dimensional features ['keypoints']" in caplog.text
+
+
 def test_remove_feature_updates_stats(sample_dataset, tmp_path):
     """Test that removing a feature removes it from stats."""
     feature_info = {"dtype": "float32", "shape": (1,), "names": None}

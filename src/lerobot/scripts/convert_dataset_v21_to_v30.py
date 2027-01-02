@@ -438,7 +438,7 @@ def convert_episodes_metadata(root, new_root, episodes_metadata, episodes_video_
     )
     write_episodes(ds_episodes, new_root)
 
-    stats = aggregate_stats(list(episodes_stats.values()))
+    stats = aggregate_stats(list(episodes_stats.values()), load_info(root).features)
     write_stats(stats, new_root)
 
 
