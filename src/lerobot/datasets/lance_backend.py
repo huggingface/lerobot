@@ -78,7 +78,7 @@ from .lance_utils import (
     resolve_lance_uri,
     to_lance_column,
 )
-from .utils import resolve_episode_indices
+from .utils import frame_indices_to_timestamps, resolve_episode_indices, shift_timestamps
 from .video_utils import FrameTimestampError, decode_video_frames_pyav, resolve_video_backend
 
 # Per-call limits for multi-sample RGB decoding within each DataLoader worker.
@@ -601,7 +601,7 @@ class LanceDatasetReader(BaseDatasetReader):
         """Map each batch sample's video windows to (file key -> frame spans).
 
         Positions come from episode metadata alone; stage 2 re-derives ranges
-        from real timestamps and fetches anything missed.
+        from the requested frame indices and fetches anything missed.
         """
         fps = float(self.meta.fps)
         windows: dict[tuple, list[tuple[int, int]]] = {}
@@ -708,7 +708,7 @@ class LanceDatasetReader(BaseDatasetReader):
         TorchCodec reuses a decoder across a file's RGB samples. PyAV opens a
         container per RGB sample over the same prefetched blob ranges.
         """
-        requests = self._build_video_requests(plans, columns["timestamp"], row_pos)
+        requests = self._build_video_requests(plans, columns, row_pos)
         entries = prepared
 
         results: list[dict[str, torch.Tensor]] = [{} for _ in plans]
@@ -838,7 +838,7 @@ class LanceDatasetReader(BaseDatasetReader):
     def _build_video_requests(
         self,
         plans: list[_SamplePlan],
-        timestamps: np.ndarray,
+        columns: dict[str, np.ndarray],
         row_pos: dict[int, int],
     ) -> dict[tuple, list[tuple[int, list[float]]]]:
         requests: dict[tuple, list[tuple[int, list[float]]]] = defaultdict(list)
@@ -846,12 +846,13 @@ class LanceDatasetReader(BaseDatasetReader):
             for key in self.meta.video_keys:
                 window = plan["windows"].get(key, [plan["abs_idx"]])
                 file_key, from_timestamp = plan["video_locations"][key]
-                requests[file_key].append(
-                    (
-                        sample_idx,
-                        [from_timestamp + float(timestamps[row_pos[row]]) for row in window],
-                    )
+                local_timestamps = frame_indices_to_timestamps(
+                    [int(columns["frame_index"][row_pos[row]]) for row in window],
+                    self.meta.fps,
+                    stored_timestamps=[float(columns["timestamp"][row_pos[row]]) for row in window],
+                    tolerance_s=self.tolerance_s,
                 )
+                requests[file_key].append((sample_idx, shift_timestamps(local_timestamps, from_timestamp)))
         return requests
 
     def _prepare_files(
