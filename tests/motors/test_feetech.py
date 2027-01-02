@@ -164,6 +164,18 @@ def test_configure_motors_writes_the_accelerations_each_servo_has():
     ]
 
 
+def test_degrees_mode_applies_software_drive_mode() -> None:
+    """A software-inverted Feetech joint must keep its sign in degree mode."""
+    bus = SerialMotorsBus(
+        port="unused",
+        motors={"joint": Motor(1, "sts3215", MotorNormMode.DEGREES)},
+        calibration={"joint": MotorCalibration(1, 1, 0, 1000, 3000)},
+    )
+
+    assert bus._normalize({1: 2910}) == {1: -80.0}
+    assert bus._unnormalize({1: -80.0}) == {1: 2910}
+
+
 def test_the_drive_mode_is_applied_in_software(dummy_motors, dummy_calibration):
     """A Feetech has no Drive_Mode register: the calibration's drive mode inverts the
     normalised value."""
