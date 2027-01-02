@@ -325,9 +325,6 @@ class TrainPipelineConfig(HubMixin):
         # `base_model`); the resumed weights and processors load from `checkpoint_path`.
 
     def validate(self) -> None:
-        if isinstance(self.dataset, MultiDatasetConfig):
-            raise NotImplementedError("Training on multiple datasets is not supported yet.")
-
         available_contexts = multiprocessing.get_all_start_methods()
         if (
             self.dataloader_multiprocessing_context is not None
@@ -392,15 +389,17 @@ class TrainPipelineConfig(HubMixin):
             self.optimizer = active_cfg.get_optimizer_preset()
             self.scheduler = active_cfg.get_scheduler_preset()
 
-        image_transforms = self.dataset.image_transforms
-        if image_transforms.enable and image_transforms.backend == "gpu" and active_cfg.device == "cpu":
-            raise ValueError(
-                "dataset.image_transforms.backend='gpu' needs an accelerator device, but policy.device is 'cpu'. "
-                "Use image_transforms.backend='dataloader' to augment in the DataLoader workers."
-            )
+        datasets = self.dataset.datasets if isinstance(self.dataset, MultiDatasetConfig) else [self.dataset]
+        for dataset in datasets:
+            image_transforms = dataset.image_transforms
+            if image_transforms.enable and image_transforms.backend == "gpu" and active_cfg.device == "cpu":
+                raise ValueError(
+                    "dataset.image_transforms.backend='gpu' needs an accelerator device, but policy.device is 'cpu'. "
+                    "Use image_transforms.backend='dataloader' to augment in the DataLoader workers."
+                )
 
-        if self.eval_steps > 0 and self.dataset.eval_split == 0.0:
-            raise ValueError("eval_steps > 0 requires dataset.eval_split > 0.0 to hold out eval data.")
+            if self.eval_steps > 0 and dataset.eval_split == 0.0:
+                raise ValueError("eval_steps > 0 requires dataset.eval_split > 0.0 to hold out eval data.")
 
         # Remote runs auto-generate the repo_id in submit_to_hf (the policy may only be
         # resolved here, from --policy.path), so don't demand it up front for them.

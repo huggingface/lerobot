@@ -53,8 +53,8 @@ def cfg_to_group(cfg: TrainPipelineConfig) -> str:
     trainable_kind = "reward_model" if cfg.is_reward_model_training else "policy"
     parts = [f"{trainable_kind}:{cfg.trainable_config.type}", f"seed:{cfg.seed}"]
     if cfg.dataset is not None:
-        assert not isinstance(cfg.dataset, MultiDatasetConfig)  # validate() rejects multiple datasets
-        parts.append(f"dataset:{cfg.dataset.repo_id}")
+        datasets = cfg.dataset.datasets if isinstance(cfg.dataset, MultiDatasetConfig) else [cfg.dataset]
+        parts.append(f"dataset:{'+'.join(dataset.repo_id for dataset in datasets)}")
     if cfg.env is not None:
         parts.append(f"env:{cfg.env.type}")
     return "-".join(parts)

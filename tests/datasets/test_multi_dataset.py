@@ -114,8 +114,6 @@ def test_multi_dataset_returns_the_samples_of_its_datasets(cfg):
         OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(3,)),
         ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(3,)),
     }
-    with pytest.raises(NotImplementedError, match="multiple datasets"):
-        cfg.validate()  # lerobot-train stops here
 
 
 def test_multi_dataset_rejects_datasets_that_are_not_aligned(cfg):

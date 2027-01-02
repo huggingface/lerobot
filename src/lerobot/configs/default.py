@@ -169,13 +169,17 @@ class MultiDatasetConfig:
     datasets: list[DatasetConfig]
 
     def __post_init__(self) -> None:
-        if any(dataset.streaming for dataset in self.datasets):
+        if self.streaming:
             raise NotImplementedError("Streaming multiple datasets is not supported yet.")
         if any(dataset.eval_split for dataset in self.datasets):
             raise NotImplementedError("`eval_split` is not supported with multiple datasets.")
         locations = [(dataset.repo_id, dataset.subfolder) for dataset in self.datasets]
         if len(set(locations)) != len(locations):
             raise ValueError("A dataset is listed more than once.")
+
+    @property
+    def streaming(self) -> bool:
+        return any(dataset.streaming for dataset in self.datasets)
 
 
 TRACKIO_RESUME_MODES = frozenset({"allow", "must", "never"})
