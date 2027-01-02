@@ -429,33 +429,6 @@ def _sample_beta_timesteps(
     return time_offset + scale * samples
 
 
-def _mask_discrete_action_spans(
-    *,
-    input_ids: Tensor,
-    mask: Tensor,
-    start_token_id: int | None,
-    end_token_id: int | None,
-) -> Tensor:
-    if start_token_id is None or end_token_id is None:
-        return mask
-    mask = mask.clone()
-    for batch_idx in range(input_ids.shape[0]):
-        row = input_ids[batch_idx]
-        starts = (row == int(start_token_id)).nonzero(as_tuple=False).flatten().tolist()
-        ends = (row == int(end_token_id)).nonzero(as_tuple=False).flatten().tolist()
-        end_ptr = 0
-        for start in starts:
-            while end_ptr < len(ends) and ends[end_ptr] < start:
-                end_ptr += 1
-            if end_ptr >= len(ends):
-                mask[batch_idx, start:] = False
-                break
-            end = int(ends[end_ptr])
-            mask[batch_idx, start : end + 1] = False
-            end_ptr += 1
-    return mask
-
-
 def _drop_trivial_attention_mask(model_inputs: dict[str, Tensor]) -> dict[str, Tensor]:
     attention_mask = model_inputs.get("attention_mask")
     if isinstance(attention_mask, Tensor) and bool(attention_mask.to(dtype=torch.bool).all().item()):
@@ -990,8 +963,8 @@ class MolmoAct2Policy(PreTrainedPolicy):
     def _iter_compile_targets(self) -> Iterator[tuple[str, torch.nn.Module, bool | None]]:
         """Yield the numerically validated MolmoAct2 training compile boundary.
 
-        The outer policy/model forwards intentionally remain eager: multimodal
-        packing, action-span handling, and metrics contain data-dependent Python
+        The outer policy/model forwards intentionally remain eager: video
+        packing and metrics contain data-dependent Python
         control flow. Compiling those wrappers would add graph breaks without
         improving the transformer-heavy training path. The VLM, vision tower,
         and connector also remain eager in both FFT and LoRA modes. Real-batch
@@ -1094,30 +1067,7 @@ class MolmoAct2Policy(PreTrainedPolicy):
                 return input_ids != -1
             return None
 
-        backbone = self._backbone()
-        get_encoder_attention_mask = getattr(backbone, "_get_encoder_attention_mask", None)
-        if callable(get_encoder_attention_mask):
-            mask = get_encoder_attention_mask(input_ids, attention_mask)
-        elif attention_mask is not None:
-            mask = attention_mask.to(dtype=torch.bool)
-        elif input_ids is not None:
-            mask = input_ids != -1
-        else:
-            return None
-
-        if input_ids is None or mask is None:
-            return mask
-
-        mask = mask.to(dtype=torch.bool).clone()
-        eos_token_id = getattr(self.model.config, "eos_token_id", None)
-        if eos_token_id is not None:
-            mask &= input_ids != int(eos_token_id)
-        return _mask_discrete_action_spans(
-            input_ids=input_ids,
-            mask=mask,
-            start_token_id=getattr(self.model.config, "action_start_token_id", None),
-            end_token_id=getattr(self.model.config, "action_end_token_id", None),
-        )
+        return self._backbone()._get_encoder_attention_mask(input_ids, attention_mask)
 
     def _load_discrete_action_tokenizer(self) -> Any:
         if self.action_tokenizer is None:
@@ -2042,7 +1992,7 @@ class MolmoAct2Policy(PreTrainedPolicy):
                             attention_mask=model_inputs.get("attention_mask"),
                         )
                     )
-                actions = self._backbone().generate_actions_from_inputs(
+                actions = self._backbone()._generate_actions_from_inputs(
                     **model_inputs,
                     action_dim_is_pad=batch.get("action_dim_is_pad"),
                     action_horizon=self._generation_action_horizon(),
