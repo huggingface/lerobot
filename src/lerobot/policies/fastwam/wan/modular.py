@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
+from itertools import chain
 from typing import Any
 
 import torch
@@ -1247,6 +1248,8 @@ class FastWAM(torch.nn.Module):
         # while staying out of `state_dict()` / `parameters()`.
         super()._apply(fn, *args, **kwargs)
         self.vae._apply(fn)
+        # The VAE first: FSDP2 CPU offload keeps the other weights on the CPU.
+        self.device = next(chain(self.vae.parameters(), self.parameters())).device
         # A pinned text encoder (e.g. on CPU) must NOT follow device moves — leave it put.
         if self.text_encoder is not None and self._text_encoder_device is None:
             self.text_encoder._apply(fn)
@@ -1297,7 +1300,7 @@ class FastWAM(torch.nn.Module):
         if self.proprio_dim is None or proprio.shape[1] != self.proprio_dim:
             raise ValueError(f"`proprio` last dim must be {self.proprio_dim}, got {proprio.shape[1]}")
         proprio_token = self.proprio_encoder(
-            proprio.to(device=self.device, dtype=context.dtype).unsqueeze(1)
+            proprio.to(device=self.device, dtype=self.proprio_encoder.weight.dtype).unsqueeze(1)
         ).to(dtype=context.dtype)  # [B, 1, D]
         proprio_mask = torch.ones((context_mask.shape[0], 1), dtype=torch.bool, device=context_mask.device)
         return (

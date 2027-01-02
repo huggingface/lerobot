@@ -170,6 +170,46 @@ def test_public_dtype_train_infer_and_checkpoint(offline_components, tmp_path, f
     assert loaded.config.dtype == dtype
 
 
+def test_the_recorded_device_follows_the_model(offline_components):
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32))
+    core = policy.model
+    object.__setattr__(core, "vae", nn.Linear(2, 2))  # not registered, as in FastWAM
+    core.mot._apply = lambda fn, recurse=True: core.mot  # as if FSDP2 CPU offload put the weights back
+    policy.to("meta")  # meta stands in for a GPU
+    assert core.device == torch.device("meta")
+    policy.to_empty(device="cpu")
+    assert core.device == torch.device("cpu")
+
+
+def test_policy_without_proprio_dim_ignores_the_state(offline_components):
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32, proprio_dim=None))
+    assert policy.predict_action_chunk(training_batch()).shape == (1, 8, 3)
+
+
+@pytest.mark.parametrize(
+    ("device", "float32_layers"),
+    [
+        ("cpu", False),
+        ("cpu", True),
+        pytest.param(
+            "cuda", False, marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+        ),
+    ],
+)
+def test_bfloat16_policy_runs_without_autocast(offline_components, device, float32_layers):
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32)).to(device, torch.bfloat16)
+    if float32_layers:  # such a policy needs no cast on the CPU
+        for name in ("time_embedding", "time_projection", "head"):
+            getattr(policy.model.video_expert, name).float()
+    dtypes = set()
+    policy.model.video_expert.time_embedding.register_forward_pre_hook(lambda _, x: dtypes.add(x[0].dtype))
+    loss, _ = policy(training_batch())
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert torch.isfinite(policy.predict_action_chunk(training_batch())).all()
+    assert dtypes == {torch.float32 if device == "cuda" or float32_layers else torch.bfloat16}
+
+
 def test_cli_backbone_conversion_loads_weights_and_trains(offline_components, tmp_path, monkeypatch):
     torch.manual_seed(7)
     original = FastWAMPolicy(tiny_config(dtype=torch.float32))
