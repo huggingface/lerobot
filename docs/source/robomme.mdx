@@ -117,13 +117,21 @@ dataset = LeRobotDataset("lerobot/robomme")
 
 The env wrapper exposes its cameras under `pixels/<camera_name>`, named by `RoboMMEEnvConfig.front_camera_name` and `RoboMMEEnvConfig.wrist_camera_name` (`camera1` and `camera2` by default). The policy receives them as `observation.images.camera1` and `observation.images.camera2`, and the state (`agent_pos`) as `observation.state`.
 
-The dataset's raw columns do not match those policy keys, so pass a `--rename_map` when fine-tuning:
+When fine-tuning, use `--rename_map` to map RoboMME's feature keys to the keys the policy expects.
 
 ```bash
 --rename_map='{"image": "observation.images.camera1", "wrist_image": "observation.images.camera2", "state": "observation.state", "actions": "action"}'
 ```
 
 Override `--env.front_camera_name` / `--env.wrist_camera_name` if you train against different key names, so evaluation observations match the keys the policy was trained on.
+
+### Sample image history
+
+To load the two previous frames and the current frame from RoboMME's front camera (`image`), add [`--dataset.delta_indices`](./lerobot-dataset-v3#set-timestep-offsets-for-nonstandard-feature-keys) to your `lerobot-train` command.
+
+```bash
+--dataset.delta_indices='{"image": [-2, -1, 0]}'
+```
 
 ## Action Spaces
 

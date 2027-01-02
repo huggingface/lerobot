@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import Any
 
 from huggingface_hub.errors import HFValidationError
 from huggingface_hub.utils import validate_repo_id
@@ -26,6 +27,7 @@ from torch.optim.lr_scheduler import LambdaLR
 
 from lerobot.configs import NormalizationMode, PreTrainedConfig
 from lerobot.optim import AdamWConfig, LRSchedulerConfig
+from lerobot.utils.constants import OBS_IMAGE, OBS_IMAGES
 
 
 @LRSchedulerConfig.register_subclass("lawam_cosine_with_min_lr")
@@ -259,31 +261,28 @@ class LaWAMConfig(PreTrainedConfig):
 
     @property
     def observation_delta_indices(self) -> list[int]:
-        """Return the current timestep for non-visual observations."""
+        """Use the current frame by default."""
         return [0]
 
-    @property
-    def image_observation_delta_indices(self) -> list[int]:
-        """Return current and future frames required by the LAM teacher."""
-        if self.num_video_frames == 1:
-            return [0]
-        last_action_index = self.action_horizon - 1
-        return [
-            round(frame_idx * last_action_index / (self.num_video_frames - 1))
-            for frame_idx in range(self.num_video_frames)
-        ]
-
-    @property
-    def state_observation_delta_indices(self) -> list[int]:
-        """Return only the current robot state."""
-        return [0]
+    def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
+        """Sample `num_video_frames` images per camera across the action horizon."""
+        delta_indices = super().get_delta_indices(features)
+        if self.num_video_frames > 1:
+            frames = [
+                round(i * (self.action_horizon - 1) / (self.num_video_frames - 1))
+                for i in range(self.num_video_frames)
+            ]
+            for key in delta_indices:
+                if key == OBS_IMAGE or key.startswith(f"{OBS_IMAGES}."):
+                    delta_indices[key] = frames.copy()
+        return delta_indices
 
     @property
     def action_delta_indices(self) -> list[int]:
-        """Return action indices covering the configured prediction horizon."""
+        """Sample `action_horizon` actions starting at the current frame."""
         return list(range(self.action_horizon))
 
     @property
     def reward_delta_indices(self) -> None:
-        """Indicate that LaWAM does not request reward history from datasets."""
+        """LaWAM does not request a reward window."""
         return None

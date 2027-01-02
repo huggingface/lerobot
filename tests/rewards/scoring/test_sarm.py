@@ -85,7 +85,7 @@ class _FakeModel:
             image_key=IMAGE_KEY,
             state_key=STATE_KEY,
             n_obs_steps=4,
-            observation_delta_indices=DELTAS,
+            get_delta_indices=lambda features: dict.fromkeys(features, DELTAS),
             uses_dual_heads=dual_heads,
             head_mode=head_mode,
             stride=stride,
@@ -121,6 +121,7 @@ class _FakeDataset:
             episodes=[{"dataset_from_index": 0, "dataset_to_index": num_frames}],
             stats={"observation.state": {}},
         )
+        self.features = {IMAGE_KEY: {}, STATE_KEY: {}} if with_state else {IMAGE_KEY: {}}
         self.with_state = with_state
         self.row_requests: list[int] = []
 

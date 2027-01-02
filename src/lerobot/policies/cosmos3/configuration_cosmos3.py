@@ -30,7 +30,7 @@ from draccus.utils import DecodingError
 
 from lerobot.configs import NormalizationMode, PreTrainedConfig
 from lerobot.optim import AdamWConfig, WarmupStableDecaySchedulerConfig
-from lerobot.utils.constants import ACTION
+from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_IMAGES
 from lerobot.utils.import_utils import _transformers_available
 
 if TYPE_CHECKING or _transformers_available:
@@ -329,8 +329,7 @@ class Cosmos3Config(PreTrainedConfig):
     """
 
     # LeRobot policy settings
-    # Observation steps, the current one and the past states as history actions. Only 1 is supported.
-    n_obs_steps: int = 1
+    n_obs_steps: int = 1  # Cosmos3 supports only the current observation as input.
     chunk_size: int = 16  # Number of action steps predicted per denoising call
     n_action_steps: int = 16  # Number of action steps to execute
     # Actions are zero padded to this width, the width of the action projections.
@@ -545,14 +544,14 @@ class Cosmos3Config(PreTrainedConfig):
             decay_type="linear",
         )
 
-    @property
-    def observation_delta_indices(self) -> None:
-        return None
-
-    @property
-    def image_observation_delta_indices(self) -> list[int]:
-        """The video clip of a training sample: the condition frame and the chunk_size frames the actions lead to."""
-        return list(range(self.chunk_size + 1))
+    def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
+        """Sample the current frame and the next `chunk_size` frames for each camera."""
+        delta_indices = super().get_delta_indices(features)
+        frames = list(range(self.chunk_size + 1))
+        for key in delta_indices:
+            if key == OBS_IMAGE or key.startswith(f"{OBS_IMAGES}."):
+                delta_indices[key] = frames.copy()
+        return delta_indices
 
     @property
     def drop_n_last_frames(self) -> int:

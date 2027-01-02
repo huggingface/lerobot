@@ -30,6 +30,7 @@ from huggingface_hub.errors import HfHubHTTPError
 from lerobot.utils.device_utils import auto_select_torch_device, is_torch_device_available
 from lerobot.utils.hub import HubMixin
 
+from .delta_indices import DeltaIndicesMixin
 from .types import PolicyFeature
 
 if TYPE_CHECKING:
@@ -40,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
-class RewardModelConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
+class RewardModelConfig(draccus.ChoiceRegistry, HubMixin, DeltaIndicesMixin, abc.ABC):
     """Base configuration for reward models.
 
     Args:
@@ -81,18 +82,6 @@ class RewardModelConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
         if not isinstance(choice_name, str):
             raise TypeError(f"Expected string from get_choice_name, got {type(choice_name)}")
         return choice_name
-
-    @property
-    def observation_delta_indices(self) -> list[int] | None:
-        return None
-
-    @property
-    def action_delta_indices(self) -> list[int] | None:
-        return None
-
-    @property
-    def reward_delta_indices(self) -> list[int] | None:
-        return None
 
     def get_optimizer_preset(self) -> "OptimizerConfig | None":
         """Default optimizer for this reward model, or ``None`` for zero-shot models."""

@@ -27,7 +27,7 @@ from torch import nn
 pytest.importorskip("transformers", reason="lawam requires the `lawam` extra (transformers)")
 pytest.importorskip("diffusers", reason="lawam requires the `lawam` extra (diffusers)")
 
-from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
+from lerobot.configs import DatasetConfig, FeatureType, NormalizationMode, PolicyFeature
 from lerobot.datasets.factory import resolve_delta_timestamps
 from lerobot.policies.factory import get_policy_class, make_policy_config, make_pre_post_processors
 from lerobot.policies.lawam.configuration_lawam import (
@@ -667,7 +667,8 @@ def test_dataset_sampling_uses_the_configured_action_horizon() -> None:
         features={ACTION: {}, "observation.images.front": {}},
     )
 
-    delta_timestamps = resolve_delta_timestamps(cfg, dataset_meta)
+    dataset_cfg = DatasetConfig(repo_id="test/lawam")
+    delta_timestamps = resolve_delta_timestamps(cfg, dataset_cfg, dataset_meta)
 
     assert delta_timestamps is not None
     assert len(delta_timestamps[ACTION]) == 10
