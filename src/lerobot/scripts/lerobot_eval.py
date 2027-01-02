@@ -248,7 +248,6 @@ def rollout(
 
     owned_datasets: list[LeRobotDataset] = []  # datasets created here, so this call must finalize them
     raw_observation = None
-    task_desc = ""
     if recording_datasets is None and recording_dir is not None and env_features is not None:
         features = _env_features_to_dataset_features(env_features)
         fps = env.unwrapped.metadata.get("render_fps", 30)
@@ -271,10 +270,6 @@ def rollout(
 
     if recording_datasets is not None:
         raw_observation = deepcopy(observation)
-        try:
-            task_desc = list(env.call("task_description"))[0]
-        except (AttributeError, NotImplementedError):
-            task_desc = ""
 
     all_observations = []
     all_actions = []
@@ -325,12 +320,14 @@ def rollout(
             # Infer "task" from sub-environments (prefer natural language description).
             # env.call() works with both SyncVectorEnv and AsyncVectorEnv.
             try:
-                observation["task"] = list(env.call("task_description"))
+                tasks = env.call("task_description")
             except (AttributeError, NotImplementedError):
                 try:
-                    observation["task"] = list(env.call("task"))
+                    tasks = env.call("task")
                 except (AttributeError, NotImplementedError):
-                    observation["task"] = [""] * env.num_envs
+                    tasks = ("",) * env.num_envs
+            # Keep the raw per-environment instructions for recording before processors edit the batch.
+            observation["task"] = list(tasks)
 
             # Apply environment-specific preprocessing (e.g., IsaaclabArenaProcessorStep for Isaac Lab Arena)
             observation = env_preprocessor(observation)
@@ -404,7 +401,7 @@ def rollout(
                         reward[env_idx],
                         successes[env_idx],
                         bool(episode_ends[env_idx]),
-                        task_desc,
+                        tasks[env_idx],
                         recording_datasets[env_idx].features,
                     )
                     recording_datasets[env_idx].add_frame(frame)
