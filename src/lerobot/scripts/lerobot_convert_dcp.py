@@ -110,7 +110,7 @@ def _publish_converted(pretrained_dir: Path, repo_id: str, private: bool | None)
                 revision=train_cfg.dataset.revision,
             )
             dataset_schema = LeRobotDatasetSchema(
-                dataset_meta, DatasetTransformPipeline(train_cfg.dataset.transforms)
+                dataset_meta, DatasetTransformPipeline(train_cfg.dataset.transforms), delta_timestamps=None
             )
         except Exception as e:  # noqa: BLE001
             logging.warning(

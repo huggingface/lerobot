@@ -13,9 +13,14 @@
 # limitations under the License.
 
 from .dataset_transforms import (
+    AddPadMarkersTransformStep,
     ConcatVectorsTransformStep,
     DatasetTransformPipeline,
     DatasetTransformStep,
+    FillMissingFeatureLikeTransformStep,
+    FillMissingFeatureWithShapeTransformStep,
+    PadImagesTransformStep,
+    PadVectorsTransformStep,
     RemoveFeaturesTransformStep,
     RenameFeaturesTransformStep,
     RescaleVectorsTransformStep,
@@ -64,6 +69,7 @@ from .transforms import (
 # An example of transforms effects can be found in: https://github.com/huggingface/lerobot/pull/4210
 
 __all__ = [
+    "AddPadMarkersTransformStep",
     "BatchedCoarseDropout",
     "BatchedColorJitter",
     "BatchedGammaCorrection",
@@ -83,6 +89,8 @@ __all__ = [
     "ConcatVectorsTransformStep",
     "DatasetTransformPipeline",
     "DatasetTransformStep",
+    "FillMissingFeatureLikeTransformStep",
+    "FillMissingFeatureWithShapeTransformStep",
     "GammaCorrection",
     "GaussianNoise",
     "GaussianPatchBrightness",
@@ -91,6 +99,8 @@ __all__ = [
     "ImageTransformsConfig",
     "JPEGCompression",
     "MotionBlur",
+    "PadImagesTransformStep",
+    "PadVectorsTransformStep",
     "PerSampleTransform",
     "PlanckianJitter",
     "RandomShadow",

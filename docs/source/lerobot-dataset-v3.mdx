@@ -310,7 +310,7 @@ The steps run in the given order, and each one uses the names that the previous 
 
 The default transform is `use_imagenet_stats`, which is only used for policies that normalize images with a mean and std. Your list will replace the default, so repeat the step to keep it, and pass `[]` to use the statistics of the dataset.
 
-`dataset.meta` and `dataset.features` describe the stored files, and `dataset.schema` describes the features and statistics of the transformed samples:
+`dataset.meta` and `dataset.features` describe the stored files, and `dataset.schema` describes the transformed samples. Every key of a sample is in `schema.features`, which is the data, or in `schema.indicators`, which says something about the data, such as `pad.time.action` for the time steps that are padding:
 
 ```python
 from lerobot.datasets import LeRobotDataset
@@ -324,9 +324,37 @@ print(dataset.schema.features["action"]["shape"])  # (6,)
 
 Time windows are read before the transforms, so `--dataset.delta_indices` uses the stored names. Features that you concatenate need the same time offsets.
 
+### Pad a dataset to the format of another one
+
+Samples only fit in one batch when they have the same keys and shapes. These steps add what a dataset lacks as zeros, and a marker that says what was added:
+
+| `type`                            | Parameters                            | Effect                                                                    | Marker                                                              |
+| --------------------------------- | ------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `fill_missing_feature_like`       | `key`, `like`                         | Adds the feature `key` in the format of `like`, with its time window      | `pad.key.{key}`: whether the feature was added                      |
+| `fill_missing_feature_with_shape` | `key`, `shape`, `dtype`, `time_steps` | Adds the feature `key` with this shape, and a time window of `time_steps` | `pad.key.{key}`: whether the feature was added                      |
+| `pad_vectors`                     | `keys`, `size`                        | Extends vectors to `size` dimensions                                      | `pad.dim.{key}`: which dimensions were added                        |
+| `pad_images`                      | `keys`, `size`                        | Puts cameras in the top left corner of a black `[height, width]` image    | `pad.size.{key}`: height and width of the image without the padding |
+
+For example, this dataset lacks a gripper and a wrist camera, and it has fewer joints and smaller images than the one it is used with:
+
+```bash
+--dataset.transforms='[
+    {"type": "fill_missing_feature_with_shape", "key": "observation.gripper", "shape": [1]},
+    {"type": "fill_missing_feature_like", "key": "observation.images.wrist", "like": "observation.images.top"},
+    {"type": "pad_vectors", "keys": ["observation.state", "action"], "size": 7},
+    {"type": "pad_images", "keys": ["observation.images.top", "observation.images.wrist"], "size": [480, 640]}
+]'
+```
+
+- Fill missing features before you pad them, and resize images before you pad them.
+- Use `fill_missing_feature_like` for cameras. For a language column, use `fill_missing_feature_with_shape` with `"shape": [1], "dtype": "language"`.
+- A feature without a marker has no padding. The samples of a batch need the same markers, so a dataset that needs no padding gets them from `add_pad_markers`, for example with `"markers": ["pad.dim.action"]`.
+- Added dimensions stay zero when they are normalized.
+- So far, policies only read `pad.time`. Their loss includes the added dimensions.
+
 ### Write your own dataset transform
 
-A step has two methods. `__call__` transforms a sample, and `transform_schema` declares the features and statistics of the result:
+A step has two methods. `__call__` transforms a sample, and `transform_schema` declares the features, statistics and indicators of the result:
 
 ```python
 from dataclasses import dataclass
@@ -345,10 +373,13 @@ class BinarizeTransformStep(DatasetTransformStep):
     def __call__(self, item):
         return {**item, self.key: (item[self.key] > self.threshold).float()}
 
-    def transform_schema(self, features, stats):
+    def transform_schema(self, features, stats, indicators):
         # The statistics of the original values do not describe 0 and 1. Without them, the values are not normalized.
-        return features, {key: value for key, value in stats.items() if key != self.key}
+        stats = {key: value for key, value in stats.items() if key != self.key}
+        return features, stats, indicators
 ```
+
+A step that pads a feature also adds the marker, to the sample and to `indicators`. Otherwise the padding counts as data.
 
 Put the step in a package and pass its name to load it from the command line:
 
@@ -481,6 +512,7 @@ The randomization is unchanged: each sample draws its own transforms and paramet
 Things to know:
 
 - Requires an accelerator; `--policy.device=cpu` is refused. A dataset built by hand with its own `image_transforms` callable is refused too, since those run in the workers.
+- Runs after the [dataset transforms](#dataset-transforms). The padding of `pad_images` is augmented too, and `pad.size` does not follow a transform that moves the image.
 - Supports every transform type the dataloader backend does. Types without a batched implementation (`JPEGCompression`, and torchvision classes other than `ColorJitter`, `RandomAffine`, `RandomRotation` and `Identity`) are applied one sample at a time inside the batch, so they do not get the speed-up; `JPEGCompression` also round-trips through the CPU. A transform that changes the frame size is refused on a batch of more than one sample.
 - Reproducible from `--seed`, with each process seeded differently. Augmentation does not consume the policy's random stream, and `gpu_compile` and `gpu_chunk_size` do not change what is applied.
 - Both backends run the same batched transforms in float and round once at the end, so a sample augmented on one equals the same sample augmented on the other given the same parameters.

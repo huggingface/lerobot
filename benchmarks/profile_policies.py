@@ -43,6 +43,7 @@ from lerobot.optim.factory import make_optimizer_and_scheduler
 from lerobot.policies import make_policy, make_pre_post_processors
 from lerobot.processor.rename_processor import rename_batch_keys, rename_stats
 from lerobot.scripts.lerobot_train import update_policy
+from lerobot.utils.constants import PAD_PREFIX_RE
 from lerobot.utils.logging_utils import AverageMeter, MetricsTracker
 from lerobot.utils.random_utils import set_seed
 
@@ -144,7 +145,7 @@ def current_observation(batch: dict[str, Any], dataset: Any, rename_map: dict[st
     observation = {}
     for key, value in batch.items():
         name = rename_map.get(key, key)
-        if name == "action" or name.startswith("action_") or key.startswith("pad.time."):
+        if name == "action" or name.startswith("action_") or PAD_PREFIX_RE.match(key):
             continue
         offsets = (dataset.delta_timestamps or {}).get(key)
         if offsets and name.startswith("observation."):

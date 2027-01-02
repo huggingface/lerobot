@@ -298,7 +298,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         self.revision = self.meta.revision
         self.meta.rescale_depth_stats(self._depth_output_unit)
         self.transforms = transforms if transforms is not None else DatasetTransformPipeline()
-        self.schema = LeRobotDatasetSchema(self.meta, self.transforms)
+        self.schema = LeRobotDatasetSchema(self.meta, self.transforms, delta_timestamps)
 
         if episodes is not None and any(
             episode >= self.meta.total_episodes or episode < 0 for episode in episodes

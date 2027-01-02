@@ -100,7 +100,7 @@ def _run_training_until_processors(monkeypatch, cfg, stats, *, main_process=Fals
     monkeypatch.setattr(trainer, "init_logging", lambda **kwargs: None)
     monkeypatch.setattr(trainer, "is_main_process", lambda: main_process)
     meta = SimpleNamespace(features={}, stats=stats, depth_keys=[])
-    dataset = SimpleNamespace(meta=meta, schema=LeRobotDatasetSchema(meta, DatasetTransformPipeline()))
+    dataset = SimpleNamespace(meta=meta, schema=LeRobotDatasetSchema(meta, DatasetTransformPipeline(), None))
     monkeypatch.setattr(trainer, "make_train_eval_datasets", lambda _: (dataset, None))
     monkeypatch.setattr(trainer, "make_policy", lambda **kwargs: SimpleNamespace(config=cfg.policy))
     pipelines = []

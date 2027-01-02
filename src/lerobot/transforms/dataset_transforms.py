@@ -31,12 +31,27 @@ from torchvision.transforms import InterpolationMode
 from lerobot.utils.constants import (
     DEFAULT_FEATURES,
     IMAGENET_STATS,
+    PAD_DIM,
+    PAD_KEY,
     PAD_PREFIX_RE,
+    PAD_SIZE,
     PAD_TIME,
-    TASK,
 )
 
 logger = logging.getLogger(__name__)
+
+# Statistics of added zeros, with which they stay zero in every normalization mode.
+NEUTRAL_STATS = {
+    "mean": 0.0,
+    "std": 1.0,
+    "min": -1.0,
+    "max": 1.0,
+    "q01": -1.0,
+    "q10": -1.0,
+    "q50": 0.0,
+    "q90": 1.0,
+    "q99": 1.0,
+}
 
 
 @dataclass
@@ -49,15 +64,20 @@ class DatasetTransformStep(draccus.ChoiceRegistry, abc.ABC):
     policy.
 
     A subclass is a dataclass, registered with ``DatasetTransformStep.register_subclass``, whose fields are its
-    configuration. ``__call__`` transforms a sample, and ``transform_schema`` the features and statistics from
-    which policies and processors are built before any sample is read. Both return new dicts and leave their
-    input unchanged. A step has no state and no randomness, and it is pickled for the DataLoader workers.
+    configuration. ``__call__`` transforms a sample, and ``transform_schema`` its description in the schema of
+    the dataset, from which policies and processors are built before any sample is read. Both return new dicts
+    and leave their input unchanged. A step has no state and no randomness, and it is pickled for the DataLoader
+    workers.
 
     The values of a sample are tensors with these shapes:
 
     - A vector ends with the shape of its feature, which is ``(1,)`` for a scalar.
     - A camera ends with ``(C, H, W)``, as uint8 or float. Image augmentation comes before the steps.
-    - A feature with a time window has a leading axis and a mask ``pad.time.{key}``.
+    - A feature with a time window has a leading axis and an indicator ``pad.time.{key}``.
+
+    A step that pads a feature marks it in an indicator such as ``pad.dim.{key}``, see ``lerobot.utils.constants``.
+    The marker is there even when this dataset needs no padding, so that the keys of a sample only depend on the
+    configuration. A feature without a marker has no padding.
     """
 
     @abc.abstractmethod
@@ -66,12 +86,13 @@ class DatasetTransformStep(draccus.ChoiceRegistry, abc.ABC):
 
     @abc.abstractmethod
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
-        """Return the features of the transformed samples and the statistics to normalize them with.
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        """Return the features, the statistics and the indicators of the transformed samples.
 
-        ``stats`` may lack any feature. Return both unchanged when the step does not affect them. Statistics
-        that no longer describe the values have to be updated, see ``map_stats``, or removed.
+        ``features`` and ``indicators`` need every key that ``__call__`` returns. ``stats`` may lack any
+        feature. Return what the step does not affect unchanged. Statistics that no longer describe the values
+        have to be updated, see ``map_stats``, or removed.
         """
 
 
@@ -105,6 +126,11 @@ def map_stats(
     return stats
 
 
+def _marker(dtype: str, *shape: int) -> dict[str, Any]:
+    """The description of a pad marker in the schema."""
+    return {"dtype": dtype, "shape": shape, "names": None}
+
+
 def _dim_names(feature: dict[str, Any]) -> list[str | None] | None:
     """One name per value of a vector feature. Grouped names such as ``{"motors": [...]}`` are flattened."""
     names = feature.get("names")
@@ -134,11 +160,11 @@ class RenameFeaturesTransformStep(DatasetTransformStep):
         return self._rename(item)
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
-        if unknown := set(self.rename_map) - {*features, TASK}:
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        if unknown := set(self.rename_map) - features.keys():
             raise ValueError(f"Unknown features {sorted(unknown)}.")
-        return self._rename(features), self._rename(stats)
+        return self._rename(features), self._rename(stats), self._rename(indicators)
 
 
 @DatasetTransformStep.register_subclass("select_features")
@@ -162,11 +188,11 @@ class SelectFeaturesTransformStep(DatasetTransformStep):
         return self._select(item)
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
-        if unknown := set(self.keys) - {*features, TASK}:
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        if unknown := set(self.keys) - features.keys():
             raise ValueError(f"Unknown features {sorted(unknown)}.")
-        return self._select(features), self._select(stats)
+        return self._select(features), self._select(stats), self._select(indicators)
 
 
 @DatasetTransformStep.register_subclass("remove_features")
@@ -183,11 +209,11 @@ class RemoveFeaturesTransformStep(DatasetTransformStep):
         return self._remove(item)
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
-        if unknown := set(self.keys) - {*features, TASK}:
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        if unknown := set(self.keys) - features.keys():
             raise ValueError(f"Unknown features {sorted(unknown)}.")
-        return self._remove(features), self._remove(stats)
+        return self._remove(features), self._remove(stats), self._remove(indicators)
 
 
 @DatasetTransformStep.register_subclass("select_vector_dims")
@@ -205,12 +231,13 @@ class SelectVectorDimsTransformStep(DatasetTransformStep):
         return value[..., self.indices]
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        return {**item, **{key: self._select(item[key]) for key in self.keys}}
+        markers = [f"{PAD_DIM}.{key}" for key in self.keys if f"{PAD_DIM}.{key}" in item]
+        return {**item, **{key: self._select(item[key]) for key in (*self.keys, *markers)}}
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
-        features = dict(features)
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        features, indicators = dict(features), dict(indicators)
         for key in self.keys:
             names = _dim_names(features[key])
             features[key] = {
@@ -218,7 +245,9 @@ class SelectVectorDimsTransformStep(DatasetTransformStep):
                 "shape": (*features[key]["shape"][:-1], len(self.indices)),
                 "names": names and [names[i] for i in self.indices],
             }
-        return features, map_stats(stats, self.keys, self._select)
+            if f"{PAD_DIM}.{key}" in indicators:
+                indicators[f"{PAD_DIM}.{key}"] = _marker("bool", len(self.indices))
+        return features, map_stats(stats, self.keys, self._select), indicators
 
 
 @DatasetTransformStep.register_subclass("concat_vectors")
@@ -226,7 +255,7 @@ class SelectVectorDimsTransformStep(DatasetTransformStep):
 class ConcatVectorsTransformStep(DatasetTransformStep):
     """Concatenate vector features along their last dimension into ``output_key``.
 
-    The output only has statistics when all inputs have them.
+    The output only has statistics when all inputs have them, and ``pad.dim.{output_key}`` when one is padded.
     Inputs with a time window need the same offsets in ``DatasetConfig.delta_indices``. Equal shapes do not
     imply equal time steps.
     """
@@ -237,15 +266,23 @@ class ConcatVectorsTransformStep(DatasetTransformStep):
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
         item = dict(item)
         time_pads = [item.pop(f"{PAD_TIME}.{key}") for key in self.keys if f"{PAD_TIME}.{key}" in item]
+        if any(f"{kind}.{key}" in item for kind in (PAD_DIM, PAD_KEY) for key in self.keys):
+            item[f"{PAD_DIM}.{self.output_key}"] = torch.cat(
+                [
+                    item.pop(f"{PAD_DIM}.{key}", torch.zeros(item[key].shape[-1], dtype=torch.bool))
+                    | item.pop(f"{PAD_KEY}.{key}", False)
+                    for key in self.keys
+                ]
+            )
         item[self.output_key] = torch.cat([item.pop(key) for key in self.keys], dim=-1)
         if time_pads:
             item[f"{PAD_TIME}.{self.output_key}"] = torch.stack(time_pads).any(dim=0)
         return item
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
-        features, stats = dict(features), dict(stats)
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        features, stats, indicators = dict(features), dict(stats), dict(indicators)
         parts = [features.pop(key) for key in self.keys]
         if self.output_key in features:
             raise ValueError(f"The dataset already has a feature {self.output_key!r}.")
@@ -257,6 +294,19 @@ class ConcatVectorsTransformStep(DatasetTransformStep):
             "shape": (*parts[0]["shape"][:-1], len(names)),
             "names": names if any(names) else None,
         }
+        time_pads = [
+            indicators.pop(f"{PAD_TIME}.{key}") for key in self.keys if f"{PAD_TIME}.{key}" in indicators
+        ]
+        if time_pads:
+            indicators[f"{PAD_TIME}.{self.output_key}"] = time_pads[0]
+        dim_pads = [
+            indicators.pop(f"{kind}.{key}")
+            for kind in (PAD_DIM, PAD_KEY)
+            for key in self.keys
+            if f"{kind}.{key}" in indicators
+        ]
+        if dim_pads:
+            indicators[f"{PAD_DIM}.{self.output_key}"] = _marker("bool", len(names))
 
         missing = [key for key in self.keys if key not in stats]
         part_stats = [stats.pop(key) for key in self.keys if key in stats]
@@ -273,7 +323,7 @@ class ConcatVectorsTransformStep(DatasetTransformStep):
             logger.warning(
                 f"{missing} have no statistics, so {self.output_key!r} has none and will not be normalized."
             )
-        return features, stats
+        return features, stats, indicators
 
 
 @DatasetTransformStep.register_subclass("rescale_vectors")
@@ -300,13 +350,13 @@ class RescaleVectorsTransformStep(DatasetTransformStep):
         return {**item, **{key: self._rescale(item[key]) for key in self.keys}}
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
         features = dict(features)
         for key in self.keys:
             if not features[key]["dtype"].startswith("float"):
                 features[key] = {**features[key], "dtype": "float32"}
-        return features, map_stats(stats, self.keys, self._rescale)
+        return features, map_stats(stats, self.keys, self._rescale), indicators
 
 
 @DatasetTransformStep.register_subclass("resize_images")
@@ -314,7 +364,7 @@ class RescaleVectorsTransformStep(DatasetTransformStep):
 class ResizeImagesTransformStep(DatasetTransformStep):
     """Resize cameras to ``size`` = (height, width).
 
-    The policy or its processor has to resize the images at deployment.
+    The policy or its processor has to resize the images at deployment. Use ``pad_images`` after this step.
     """
 
     keys: list[str]
@@ -326,15 +376,17 @@ class ResizeImagesTransformStep(DatasetTransformStep):
         return {**item, **{key: F.resize(item[key], size, interpolation=mode) for key in self.keys}}
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        if padded := [key for key in self.keys if f"{PAD_SIZE}.{key}" in indicators]:
+            raise ValueError(f"Resize {padded} before `pad_images`, which marks the size of the image.")
         features = dict(features)
         for key in self.keys:
             names, shape = features[key].get("names"), features[key]["shape"]
             channels_first = names and names[0] in ("channel", "channels")
             shape = (shape[0], *self.size) if channels_first else (*self.size, shape[2])
             features[key] = {**features[key], "shape": shape}
-        return features, stats
+        return features, stats, indicators
 
 
 @DatasetTransformStep.register_subclass("use_imagenet_stats")
@@ -346,15 +398,221 @@ class UseImagenetStatsTransformStep(DatasetTransformStep):
         return item
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
         imagenet = {name: torch.tensor(value, dtype=torch.float32) for name, value in IMAGENET_STATS.items()}
         rgb_keys = [
             key
             for key, ft in features.items()
             if ft["dtype"] in ("video", "image") and 3 in (ft["shape"][0], ft["shape"][-1])
         ]
-        return features, {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
+        stats = {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
+        return features, stats, indicators
+
+
+@DatasetTransformStep.register_subclass("fill_missing_feature_like")
+@dataclass
+class FillMissingFeatureLikeTransformStep(DatasetTransformStep):
+    """Add the feature ``key`` as zeros in the format of the feature ``like``, unless the dataset has it.
+
+    The format includes the time window. ``pad.key.{key}`` is true when the feature was added.
+    """
+
+    key: str
+    like: str
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        item = dict(item)
+        if self.key not in item:
+            item[self.key] = torch.zeros_like(item[self.like])
+            item[f"{PAD_KEY}.{self.key}"] = torch.tensor(True)
+            if f"{PAD_TIME}.{self.like}" in item:
+                item[f"{PAD_TIME}.{self.key}"] = torch.zeros_like(item[f"{PAD_TIME}.{self.like}"])
+        item.setdefault(f"{PAD_KEY}.{self.key}", torch.tensor(False))
+        return item
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        features, stats, indicators = dict(features), dict(stats), dict(indicators)
+        if self.key not in features:
+            like = features[self.like]
+            # The names of a camera are its axes, but those of a vector only describe the values of `like`.
+            names = like.get("names") if like["dtype"] in ("image", "video") else None
+            features[self.key] = {**like, "names": names}
+            if self.like in stats:
+                stats[self.key] = {
+                    name: np.full(np.shape(value), NEUTRAL_STATS[name])
+                    for name, value in stats[self.like].items()
+                    if name in NEUTRAL_STATS
+                }
+            if f"{PAD_TIME}.{self.like}" in indicators:
+                indicators[f"{PAD_TIME}.{self.key}"] = indicators[f"{PAD_TIME}.{self.like}"]
+        indicators[f"{PAD_KEY}.{self.key}"] = _marker("bool")
+        return features, stats, indicators
+
+
+@DatasetTransformStep.register_subclass("fill_missing_feature_with_shape")
+@dataclass
+class FillMissingFeatureWithShapeTransformStep(DatasetTransformStep):
+    """Add the feature ``key`` as zeros of ``shape``, unless the dataset has it.
+
+    ``time_steps`` is the length of its time window in the datasets that have it. With ``dtype="language"``, it
+    is a language column without messages. Use ``fill_missing_feature_like`` for a camera. ``pad.key.{key}`` is
+    true when the feature was added.
+    """
+
+    key: str
+    shape: tuple[int, ...]
+    dtype: str = "float32"
+    time_steps: int | None = None
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        item = dict(item)
+        if self.key not in item:
+            window = () if self.time_steps is None else (self.time_steps,)
+            if self.dtype == "language":
+                item[self.key] = []
+            else:
+                # Parquet datasets return all integers as int64 and all floats as float32.
+                item[self.key] = torch.tensor(np.zeros((*window, *self.shape), self.dtype).tolist())
+            item[f"{PAD_KEY}.{self.key}"] = torch.tensor(True)
+            if window:
+                item[f"{PAD_TIME}.{self.key}"] = torch.zeros(window, dtype=torch.bool)
+        item.setdefault(f"{PAD_KEY}.{self.key}", torch.tensor(False))
+        return item
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        features, stats, indicators = dict(features), dict(stats), dict(indicators)
+        if self.key not in features:
+            features[self.key] = {"dtype": self.dtype, "shape": self.shape, "names": None}
+            if self.dtype != "language":
+                stats[self.key] = {name: np.full(self.shape, value) for name, value in NEUTRAL_STATS.items()}
+            if self.time_steps is not None:
+                indicators[f"{PAD_TIME}.{self.key}"] = _marker("bool", self.time_steps)
+        indicators[f"{PAD_KEY}.{self.key}"] = _marker("bool")
+        return features, stats, indicators
+
+
+@DatasetTransformStep.register_subclass("pad_vectors")
+@dataclass
+class PadVectorsTransformStep(DatasetTransformStep):
+    """Append zeros to vector features until they have ``size`` dimensions.
+
+    ``pad.dim.{key}`` is true for the dimensions that were added.
+    """
+
+    keys: list[str]
+    size: int
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        item = dict(item)
+        for key in self.keys:
+            dim = item[key].shape[-1]
+            is_pad = item.get(f"{PAD_DIM}.{key}", torch.zeros(dim, dtype=torch.bool))
+            item[key] = torch.nn.functional.pad(item[key], (0, self.size - dim))
+            item[f"{PAD_DIM}.{key}"] = torch.nn.functional.pad(is_pad, (0, self.size - dim), value=True)
+        return item
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        features, stats, indicators = dict(features), dict(stats), dict(indicators)
+        for key in self.keys:
+            *leading, dim = features[key]["shape"]
+            if dim > self.size:
+                raise ValueError(f"{key!r} has {dim} dimensions, more than {self.size}.")
+            added = self.size - dim
+            names = _dim_names(features[key])
+            features[key] = {
+                **features[key],
+                "shape": (*leading, self.size),
+                "names": names and names + [None] * added,
+            }
+            indicators[f"{PAD_DIM}.{key}"] = _marker("bool", self.size)
+            if key in stats:
+                padding = {name: np.full((*leading, added), value) for name, value in NEUTRAL_STATS.items()}
+                stats[key] = {
+                    name: np.concatenate([value, padding[name]], axis=-1) if name in padding else value
+                    for name, value in stats[key].items()
+                }
+        return features, stats, indicators
+
+
+@DatasetTransformStep.register_subclass("pad_images")
+@dataclass
+class PadImagesTransformStep(DatasetTransformStep):
+    """Put cameras in the top left corner of a black image of ``size`` = (height, width).
+
+    ``pad.size.{key}`` is the height and width of the image without the padding.
+    """
+
+    keys: list[str]
+    size: tuple[int, int]
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        item = dict(item)
+        for key in self.keys:
+            height, width = item[key].shape[-2:]
+            padding = (0, self.size[1] - width, 0, self.size[0] - height)  # left, right, top, bottom
+            item[key] = torch.nn.functional.pad(item[key], padding)
+            item.setdefault(f"{PAD_SIZE}.{key}", torch.tensor([height, width]))
+        return item
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        features, indicators = dict(features), dict(indicators)
+        for key in self.keys:
+            names, shape = features[key].get("names"), features[key]["shape"]
+            channels_first = names and names[0] in ("channel", "channels")
+            height, width = shape[1:] if channels_first else shape[:2]
+            if height > self.size[0] or width > self.size[1]:
+                raise ValueError(f"The images of {key!r} are {(height, width)}, larger than {self.size}.")
+            shape = (shape[0], *self.size) if channels_first else (*self.size, shape[2])
+            features[key] = {**features[key], "shape": shape}
+            indicators[f"{PAD_SIZE}.{key}"] = _marker("int64", 2)
+        return features, stats, indicators
+
+
+@DatasetTransformStep.register_subclass("add_pad_markers")
+@dataclass
+class AddPadMarkersTransformStep(DatasetTransformStep):
+    """Add ``markers``, such as ``pad.dim.action``, for features that have no padding.
+
+    A dataset that needs no padding gets the markers of the datasets that it shares a batch with from this step,
+    because the samples of a batch need the same keys. The features do not change.
+    """
+
+    markers: list[str]
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        item = dict(item)
+        for marker in self.markers:
+            key = PAD_PREFIX_RE.sub("", marker)
+            if marker == f"{PAD_DIM}.{key}":
+                item[marker] = torch.zeros(item[key].shape[-1], dtype=torch.bool)
+            elif marker == f"{PAD_SIZE}.{key}":
+                item[marker] = torch.tensor(item[key].shape[-2:])
+            else:
+                item[marker] = torch.tensor(False)
+        return item
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        indicators = dict(indicators)
+        for marker in self.markers:
+            key = PAD_PREFIX_RE.sub("", marker)
+            if marker == f"{PAD_DIM}.{key}":
+                indicators[marker] = _marker("bool", features[key]["shape"][-1])
+            elif marker == f"{PAD_SIZE}.{key}":
+                indicators[marker] = _marker("int64", 2)
+            else:
+                indicators[marker] = _marker("bool")
+        return features, stats, indicators
 
 
 def _has_ndim(item: dict[str, Any], key: str, ndim: int) -> bool:
@@ -386,9 +644,9 @@ class DatasetTransformPipeline:
         return {key: value.squeeze(-1) if _has_ndim(item, key, 1) else value for key, value in item.items()}
 
     def transform_schema(
-        self, features: dict[str, dict], stats: dict[str, dict]
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
-        """Return the features of the transformed samples and the statistics to normalize them with."""
+        self, features: dict[str, dict], stats: dict[str, dict], indicators: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+        """Return the features, the statistics and the indicators of the transformed samples."""
         for step in self.steps:
-            features, stats = step.transform_schema(features, stats)
-        return features, stats
+            features, stats, indicators = step.transform_schema(features, stats, indicators)
+        return features, stats, indicators

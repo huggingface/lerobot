@@ -18,7 +18,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from lerobot.configs import is_depth_map
-from lerobot.utils.constants import LANGUAGE_COLUMNS
+from lerobot.utils.constants import LANGUAGE_COLUMNS, PAD_TIME, TASK
 
 if TYPE_CHECKING:
     from lerobot.transforms import DatasetTransformPipeline
@@ -27,14 +27,31 @@ if TYPE_CHECKING:
 
 
 class LeRobotDatasetSchema:
-    """What ``dataset[i]`` returns: the features of a sample and their statistics.
+    """What ``dataset[i]`` returns: the features of a sample, their statistics and its indicators.
+
+    ``features`` and ``indicators`` have the same format, and together they have exactly the keys of a sample.
+    The features are the data, and the indicators say something about it, such as ``pad.time.{key}``, which
+    marks the time steps of ``key`` that are padding. The shape of a feature leaves out its time window.
 
     ``LeRobotDatasetMetadata`` describes the stored files. The schema is computed from it once, at
     construction, and is never saved.
     """
 
-    def __init__(self, meta: LeRobotDatasetMetadata, transforms: DatasetTransformPipeline):
-        self.features, self.stats = transforms.transform_schema(meta.features, meta.stats or {})
+    def __init__(
+        self,
+        meta: LeRobotDatasetMetadata,
+        transforms: DatasetTransformPipeline,
+        delta_timestamps: dict[str, list[float]] | None,
+    ):
+        # The readers add the task of the frame and one marker for each time window to the stored features.
+        features = {**meta.features, TASK: {"dtype": "string", "shape": (1,), "names": None}}
+        indicators = {
+            f"{PAD_TIME}.{key}": {"dtype": "bool", "shape": (len(window),), "names": None}
+            for key, window in (delta_timestamps or {}).items()
+        }
+        self.features, self.stats, self.indicators = transforms.transform_schema(
+            features, meta.stats or {}, indicators
+        )
 
     @property
     def camera_keys(self) -> list[str]:
