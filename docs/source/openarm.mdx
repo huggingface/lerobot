@@ -18,10 +18,9 @@ To get your OpenArm, assembled or DIY, and join the global community, browse ver
 
 ## Platform Requirements
 
-<Tip warning={true}>
-  **Linux Only**: OpenArm currently only works on Linux. The CAN bus USB adapter
-  does not have macOS drivers and has not been tested on Windows.
-</Tip>
+> [!WARNING]
+> **Linux Only**: OpenArm currently only works on Linux. The CAN bus USB adapter
+> does not have macOS drivers and has not been tested on Windows.
 
 ## Safety Guide
 
@@ -213,7 +212,7 @@ lerobot-record \
     --dataset.num_episodes=10
 ```
 
-`lerobot-record` adds the date and time of the session to the dataset name, so it is saved as `my_hf_username/my_openarm_dataset_YYYYMMDD_HHMMSS`. See the [recording guide](./il_robots#record-a-dataset) for cameras, keyboard controls and the rest of the workflow.
+`lerobot-record` adds the date and time of the session to the dataset name, so it is saved as `my_hf_username/my_openarm_dataset_YYYYMMDD_HHMMSS`. See the [recording guide](./record_dataset) for cameras, keyboard controls and the rest of the workflow.
 
 ## Configuration Options
 
@@ -262,7 +261,7 @@ OpenArm uses Damiao motors with the following default configuration:
 1. Check power supply connections
 2. Verify CAN wiring (CAN-H, CAN-L, GND)
 3. Run diagnostics: `lerobot-setup-can --mode=test --interfaces=can0`
-4. See the [Damiao troubleshooting guide](./damiao#troubleshooting) for more details
+4. See the [Damiao troubleshooting guide](./damiao#damiao-troubleshooting) for more details
 
 ### CAN Interface Not Found
 

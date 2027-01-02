@@ -1,5 +1,18 @@
 # Praxis-1
 
+| At a glance |                                                                                                                                                                                                                                                                                 |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Policy type | `--policy.type=praxis`                                                                                                                                                                                                                                                          |
+| Family      | World action model (WAM)                                                                                                                                                                                                                                                        |
+| Size        | 27.2B parameters                                                                                                                                                                                                                                                                |
+| GPU memory  | One 80 GB GPU to run (about 62 GB peak). Training in full needs at least 4 × 80 GB                                                                                                                                                                                              |
+| Takes text  | Yes                                                                                                                                                                                                                                                                             |
+| Starts from | Pretrained: [`runwayml/praxis-1-droid-lerobot`](https://huggingface.co/runwayml/praxis-1-droid-lerobot) for a DROID rig, or [`runwayml/praxis-1-base-lerobot`](https://huggingface.co/runwayml/praxis-1-base-lerobot) for a new rig. Gated: accept their terms on the Hub first |
+| Install     | `pip install 'lerobot[praxis,dataset]'`, plus the attention kernels in [Installation](#installation)                                                                                                                                                                            |
+| Guide shows | Checkpoints for DROID (Franka) and YAM                                                                                                                                                                                                                                          |
+| License     | Apache 2.0                                                                                                                                                                                                                                                                      |
+| Paper       | None yet. [Announcement](https://runway.com/news/praxis-1-is-now-available) (Runway, 2026)                                                                                                                                                                                      |
+
 `praxis` is the LeRobot adapter of [Praxis-1](https://runway.com/news/praxis-1-is-now-available), Runway's open-weight
 World Action Model for robots. Praxis-1 is a video-action model: a chunk-causal video diffusion
 backbone (a 27B-parameter mixture-of-experts transformer, about 3B active per token) denoises the
@@ -469,7 +482,7 @@ python examples/praxis/convert_checkpoint.py \
 # one camera: add --camera-keys observation.images.exterior
 
 lerobot-rollout --strategy.type=base --policy.path=outputs/praxis-1-so101 \
-    --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=my_so101 \
+    --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=my_follower \
     --robot.cameras="{exterior: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}, wrist: {type: opencv, index_or_path: 2, width: 640, height: 480, fps: 30}}" \
     --policy.grip_closed=<closed> --policy.grip_open=<open> \
     --fps=15 --interpolation_multiplier=2 \

@@ -1,5 +1,18 @@
 # GR00T Policy
 
+| At a glance |                                                                                                                              |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Policy type | `--policy.type=groot`                                                                                                        |
+| Family      | Vision-language-action model (VLA)                                                                                           |
+| Size        | 3B parameters                                                                                                                |
+| GPU memory  | 24–40 GB to train                                                                                                            |
+| Takes text  | Yes                                                                                                                          |
+| Starts from | Pretrained: [`nvidia/GR00T-N1.7-3B`](https://huggingface.co/nvidia/GR00T-N1.7-3B)                                            |
+| Install     | `pip install 'lerobot[groot]'`, on a computer with an NVIDIA GPU                                                             |
+| Guide shows | Real robot (SO-101), simulation (LIBERO)                                                                                     |
+| License     | Weights: [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/) |
+| Paper       | [GR00T N1](https://arxiv.org/abs/2503.14734) (NVIDIA, 2025), about the first version                                         |
+
 GR00T is an NVIDIA foundation model family for generalized humanoid robot reasoning and skills. It is a cross-embodiment policy that accepts multimodal input, including language, images, and proprioception, to perform manipulation tasks in diverse environments.
 
 LeRobot integrates GR00T N1.7 through the `groot` policy type.
@@ -195,7 +208,7 @@ export MODEL_ID=your_trained_model_on_huggingface
 WRIST_CAM='wrist: {type: opencv, index_or_path: 2, width: 640, height: 480, fps: 30, fourcc: "MJPG"}'
 FRONT_CAM='front: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30, fourcc: "MJPG"}'
 export ROBOT_CAMERAS="{ $WRIST_CAM, $FRONT_CAM }"
-export ROBOT_ID=follower_robot
+export ROBOT_ID=my_follower
 export ROBOT_PORT=/dev/ttyACM0
 
 # Set --inference.rtc.enabled=False if RTC causes inference instability

@@ -1,5 +1,18 @@
 # SmolVLA
 
+| At a glance |                                                                                   |
+| ----------- | --------------------------------------------------------------------------------- |
+| Policy type | `--policy.type=smolvla`                                                           |
+| Family      | Vision-language-action model (VLA)                                                |
+| Size        | 450M parameters                                                                   |
+| GPU memory  | 10–16 GB to train                                                                 |
+| Takes text  | Yes                                                                               |
+| Starts from | Pretrained: [`lerobot/smolvla_base`](https://huggingface.co/lerobot/smolvla_base) |
+| Install     | `pip install 'lerobot[smolvla]'`                                                  |
+| Guide shows | Real robot (SO-101)                                                               |
+| License     | Apache 2.0                                                                        |
+| Paper       | [SmolVLA](https://huggingface.co/papers/2506.01844) (Shukor et al., 2025)         |
+
 SmolVLA is Hugging Face’s lightweight foundation model for robotics. Designed for easy fine-tuning on LeRobot datasets, it helps accelerate your development!
 
 <p align="center">
@@ -98,7 +111,7 @@ lerobot-train --help
 
 ## Evaluate the finetuned model and run it in real-time
 
-Similarly for when recording an episode, it is recommended that you are logged in to the HuggingFace Hub. You can follow the corresponding steps: [Record a dataset](./il_robots#record-a-dataset).
+Similarly for when recording an episode, it is recommended that you are logged in to the HuggingFace Hub. You can follow the corresponding steps: [Record a dataset](./record_dataset).
 Once you are logged in, you can run inference in your setup by doing:
 
 ```bash
@@ -106,7 +119,7 @@ lerobot-rollout \
   --strategy.type=base \
   --robot.type=so101_follower \
   --robot.port=/dev/ttyACM0 \
-  --robot.id=my_blue_follower_arm \
+  --robot.id=my_follower \
   --robot.cameras="{ top: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}, wrist: {type: opencv, index_or_path: 1, width: 640, height: 480, fps: 30}}" \
   --rename_map='{"observation.images.top": "observation.images.camera1", "observation.images.wrist": "observation.images.camera2"}' \
   --task="Grasp a lego block and put it in the bin." \

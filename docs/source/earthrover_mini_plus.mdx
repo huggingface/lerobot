@@ -176,7 +176,7 @@ hf auth login --token ${HUGGINGFACE_TOKEN} --add-to-git-credential
 Store your Hugging Face username:
 
 ```bash
-HF_USER=$(hf auth whoami | awk -F': *' 'NR==1 {print $2}')
+HF_USER=$(hf auth whoami --quiet)
 echo $HF_USER
 ```
 

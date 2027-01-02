@@ -27,7 +27,7 @@
 
 ## Connect to LeRobot
 
-From your [LeRobot source installation](./installation#from-source), install the Asimov and CLI dependencies:
+From your [LeRobot source installation](./installation#install-from-source-to-contribute-or-use-unreleased-features), install the Asimov and CLI dependencies:
 
 ```bash
 uv sync --locked --extra asimov --extra core_scripts
@@ -126,7 +126,7 @@ uv run --locked lerobot-record \
   --dataset.rgb_encoder.vcodec=h264
 ```
 
-Set `HF_USER` to your Hub username and follow the [shared recording guide](./il_robots#record-a-dataset) for authentication, episode controls and upload options. Choose a fresh dataset name for each recording session. To record with a gamepad, substitute the `teleop` arguments from the gamepad command above.
+Set `HF_USER` to your Hub username and follow the [shared recording guide](./record_dataset) for authentication, episode controls and upload options. Choose a fresh dataset name for each recording session. To record with a gamepad, substitute the `teleop` arguments from the gamepad command above.
 
 The onboard camera shares the SDK connection: UDP carries control/state and LiveKit carries video. Frames are resized to the configured dimensions; camera `fps` does not change the robot's stream rate. `dataset.video=true` alone does not enable a camera. Check that the resulting dataset contains `observation.images.front` and MP4 files under `videos/`.
 

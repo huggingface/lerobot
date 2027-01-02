@@ -1,6 +1,6 @@
-# Compute HW Guide for LeRobot Training
+# Which GPU do I need?
 
-Rough sizing for training a LeRobot policy: how much VRAM each policy needs, what training time looks like, and where to run when local hardware isn't enough.
+Rough sizing for training a LeRobot policy: how much GPU memory (VRAM) each policy needs, what training time looks like, and where to run when local hardware isn't enough.
 
 The numbers below are **indicative** — order-of-magnitude figures for picking hardware, not exact predictions. Throughput depends heavily on dataset I/O, image resolution, batch size, and number of GPUs.
 
@@ -8,14 +8,15 @@ The numbers below are **indicative** — order-of-magnitude figures for picking 
 
 Policies cluster by backbone size; the groupings below give a single VRAM envelope per group instead of repeating numbers per policy. Memory scales roughly linearly with batch size; AdamW (the LeRobot default) carries optimizer state that adds ~30–100% over a forward+backward pass alone.
 
-| Group      | Policies                                    | Peak VRAM (BS 8, AdamW) | Suitable starter GPUs             |
-| ---------- | ------------------------------------------- | ----------------------: | --------------------------------- |
-| Light BC   | `act`, `vqbet`, `tdmpc`                     |                  ~2–6GB | Laptop GPU (RTX 3060), L4, A10G   |
-| Diffusion  | `diffusion`, `multi_task_dit`               |                 ~8–14GB | RTX 4070+ / L4 / A10G             |
-| Small VLA  | `smolvla`                                   |                ~10–16GB | RTX 4080+ / L4 / A10G             |
-| Large VLA  | `pi0`, `pi0_fast`, `pi05`, `xvla`, `wall_x` |                ~24–40GB | A100 40 GB+ (24 GB tight at BS 1) |
-| Multimodal | `groot`, `eo1`                              |                ~24–40GB | A100 40 GB+                       |
-| RL         | `sac`                                       |             config-dep. | See [HIL-SERL guide](./hilserl)   |
+| Group                           | Policies                                                                                                                                                                                                  | Peak VRAM (BS 8, AdamW) | Suitable starter GPUs                         |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------: | --------------------------------------------- |
+| Small imitation-learning models | `act`, `vqbet`, `tdmpc`                                                                                                                                                                                   |                  ~2–6GB | Laptop GPU (RTX 3060), L4, A10G               |
+| Diffusion-based models          | `diffusion`, `multi_task_dit`                                                                                                                                                                             |                 ~8–14GB | RTX 4070+ / L4 / A10G                         |
+| Small VLA                       | `smolvla`                                                                                                                                                                                                 |                ~10–16GB | RTX 4080+ / L4 / A10G                         |
+| Large VLAs                      | `pi0`, `pi0_fast`, `pi05`, `xvla`, `wall_x`                                                                                                                                                               |                ~24–40GB | A100 40 GB+ (24 GB tight at BS 1)             |
+| Large multimodal VLAs           | `groot`, `eo1`                                                                                                                                                                                            |                ~24–40GB | A100 40 GB+                                   |
+| Reinforcement learning          | `gaussian_actor` (trained with SAC)                                                                                                                                                                       |             config-dep. | See [HIL-SERL guide](./hilserl)               |
+| Not measured here               | `cosmos3_nano`, `cosmos3_edge`, `dm05`, `evo1`, `fastwam`, `fineart_vla`, `flux3`, `g05`, `lawam`, `lingbot_va`, `lingbot_vla_v2`, `longwam`, `molmoact2`, `nat_vla`, `praxis`, `vla_jepa`, `wall_oss_05` |                       — | See each policy's page; most need a large GPU |
 
 Memory-bound? Drop the batch size (~linear), use gradient accumulation to recover effective batch, or for SmolVLA leave `freeze_vision_encoder=True`.
 
@@ -99,4 +100,4 @@ Notes:
 - Run `hf auth login` once before submitting, the job runs under your token.
 - `--job.target` maps onto the table above: `t4-small`/`t4-medium` (T4, ACT only), `l4x1`/`l4x4` (L4 24 GB), `a10g-small/large/largex2/largex4` (A10G 24 GB scaled out), `a100-large` (A100). List the current catalogue with pricing via `hf jobs hardware`, or see [https://huggingface.co/docs/hub/jobs](https://huggingface.co/docs/hub/jobs).
 - The job defaults to a `2d` (48h) timeout. Override it with `--job.timeout=4h` (or any other valid duration string) to shorten or extend the timeout. The job automatically stops when the command completes.
-- For the full walkthrough — dataset upload, checkpoint streaming, resuming a run on a job — see the [imitation-learning training guide](./il_robots#train-using-hugging-face-jobs).
+- For the full walkthrough — dataset upload, checkpoint streaming, resuming a run on a job — see the [training step of the tutorial](./train_policy).
