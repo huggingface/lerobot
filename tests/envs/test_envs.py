@@ -25,7 +25,13 @@ from gymnasium.envs.registration import register, registry as gym_registry
 from gymnasium.utils.env_checker import check_env
 
 from lerobot.configs.types import PolicyFeature
-from lerobot.envs.configs import AlohaEnvConfig, EnvConfig, HILSerlRobotEnvConfig, PushtEnvConfig
+from lerobot.envs.configs import (
+    AlohaEnvConfig,
+    EnvConfig,
+    HILSerlRobotEnvConfig,
+    MetaworldEnvConfig,
+    PushtEnvConfig,
+)
 from lerobot.envs.factory import make_env, make_env_config, make_task_env
 from lerobot.envs.utils import prepare_canonical_observation, preprocess_observation
 from lerobot.sim.integrations import envhub, gym as gym_integration
@@ -369,3 +375,12 @@ def test_env_config_saves_only_its_settings():
     config = ToyEnvConfig()
     make_task_env(config).close()
     assert "descriptor" not in draccus.encode(config)
+
+
+def test_metaworld_config_forwards_observation_size():
+    # lerobot-eval builds the env from gym_kwargs, so the size must be settable here (#5830);
+    # non-square values catch a width/height swap.
+    config = MetaworldEnvConfig(observation_width=160, observation_height=96)
+    assert config.gym_kwargs["observation_width"] == 160
+    assert config.gym_kwargs["observation_height"] == 96
+    assert MetaworldEnvConfig().gym_kwargs["observation_width"] == 480
