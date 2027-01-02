@@ -152,6 +152,16 @@ def _migrate_legacy_tolerance_s(config: dict[str, Any]) -> dict[str, Any] | None
     return migrated_config
 
 
+def _migrate_legacy_imagenet_stats(config: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the payload with ``dataset.use_imagenet_stats`` as a dataset transform, or None if absent."""
+    dataset = config.get("dataset")
+    if not isinstance(dataset, dict) or "use_imagenet_stats" not in dataset:
+        return None
+    dataset = dict(dataset)
+    imagenet = [{"type": "use_imagenet_stats"}] if dataset.pop("use_imagenet_stats") else []
+    return {**config, "dataset": {**dataset, "transforms": [*dataset.get("transforms", []), *imagenet]}}
+
+
 @dataclass
 class TrainPipelineConfig(HubMixin):
     dataset: DatasetConfig
@@ -532,7 +542,7 @@ class TrainPipelineConfig(HubMixin):
                 )
 
         cli_args = kwargs.pop("cli_args", [])
-        # Legacy migrations (RA-BC fields, pre-Trackio `wandb` section, `tolerance_s`) only apply
+        # Legacy migrations (RA-BC fields, pre-Trackio `wandb` section, dataset options) only apply
         # to framework-saved checkpoints (always JSON). Hand-written YAML/TOML configs are expected to use
         # the current schema.
         if config_file is not None and config_file.endswith(".json"):
@@ -547,6 +557,7 @@ class TrainPipelineConfig(HubMixin):
                 _migrate_legacy_rabc_fields,
                 _migrate_legacy_wandb_section,
                 _migrate_legacy_tolerance_s,
+                _migrate_legacy_imagenet_stats,
             ):
                 migrated_config = migrate(config)
                 if migrated_config is not None:

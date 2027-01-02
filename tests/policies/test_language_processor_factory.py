@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from lerobot.configs.train import CheckpointFormat
+from lerobot.datasets import LeRobotDatasetSchema
 from lerobot.policies import factory
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
@@ -16,7 +17,7 @@ from lerobot.processor import (
     PolicyProcessorPipeline,
     RelativeActionsProcessorStep,
 )
-from lerobot.transforms import ImageTransformsConfig
+from lerobot.transforms import DatasetTransformPipeline, ImageTransformsConfig
 
 
 def test_language_rollout_loads_checkpoint_processors_even_when_dataset_stats_are_present(monkeypatch):
@@ -98,11 +99,9 @@ def _run_training_until_processors(monkeypatch, cfg, stats, *, main_process=Fals
     monkeypatch.setattr(trainer.ParallelDims, "from_config", lambda *args: None)
     monkeypatch.setattr(trainer, "init_logging", lambda **kwargs: None)
     monkeypatch.setattr(trainer, "is_main_process", lambda: main_process)
-    monkeypatch.setattr(
-        trainer,
-        "make_train_eval_datasets",
-        lambda _: (SimpleNamespace(meta=SimpleNamespace(stats=stats)), None),
-    )
+    meta = SimpleNamespace(features={}, stats=stats, depth_keys=[])
+    dataset = SimpleNamespace(meta=meta, schema=LeRobotDatasetSchema(meta, DatasetTransformPipeline()))
+    monkeypatch.setattr(trainer, "make_train_eval_datasets", lambda _: (dataset, None))
     monkeypatch.setattr(trainer, "make_policy", lambda **kwargs: SimpleNamespace(config=cfg.policy))
     pipelines = []
 

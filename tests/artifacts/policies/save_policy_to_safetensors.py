@@ -38,9 +38,9 @@ def get_policy_stats(ds_repo_id: str, policy_name: str, policy_kwargs: dict):
     train_cfg.validate()  # Needed for auto-setting some parameters
 
     dataset, _ = make_train_eval_datasets(train_cfg)
-    dataset_stats = dataset.meta.stats
-    policy = make_policy(train_cfg.policy, ds_meta=dataset.meta)
-    preprocessor, postprocessor = make_pre_post_processors(train_cfg.policy, dataset_stats=dataset_stats)
+    schema = dataset.schema
+    policy = make_policy(train_cfg.policy, ds_schema=schema, ds_meta=dataset.meta)
+    preprocessor, postprocessor = make_pre_post_processors(train_cfg.policy, dataset_stats=schema.stats)
     policy.train()
 
     optimizer, _ = make_optimizer_and_scheduler(train_cfg, policy)

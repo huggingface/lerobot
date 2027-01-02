@@ -17,11 +17,8 @@ import logging
 import math
 from typing import TYPE_CHECKING, Any
 
-import torch
-
 from lerobot.configs import DatasetConfig, PreTrainedConfig, RewardModelConfig
-from lerobot.transforms import ImageTransforms
-from lerobot.utils.constants import IMAGENET_STATS
+from lerobot.transforms import DatasetTransformPipeline, ImageTransforms
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
@@ -161,20 +158,6 @@ def _make_image_transforms(dataset_cfg: DatasetConfig) -> ImageTransforms | None
     return ImageTransforms(cfg) if cfg.enable and cfg.backend == "dataloader" else None
 
 
-def _apply_imagenet_stats(
-    dataset_cfg: DatasetConfig, dataset: LeRobotDataset | StreamingLeRobotDataset
-) -> None:
-    """Replace the statistics of the RGB cameras with those of ImageNet if `use_imagenet_stats` is set."""
-    if not dataset_cfg.use_imagenet_stats:
-        return
-    for key in dataset.meta.camera_keys:
-        if key in dataset.meta.depth_keys:
-            continue  # Exclude depth keys from ImageNet stats
-        dataset.meta.stats.setdefault(key, {})
-        for stats_type, stats in IMAGENET_STATS.items():
-            dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
-
-
 def _make_single_dataset(
     dataset_cfg: DatasetConfig,
     model_cfg: PreTrainedConfig | RewardModelConfig,
@@ -196,6 +179,7 @@ def _make_single_dataset(
         "subfolder": dataset_cfg.subfolder,
         "delta_timestamps": delta_timestamps,
         "tolerance_s": dataset_cfg.tolerance_s,
+        "transforms": DatasetTransformPipeline(dataset_cfg.transforms),
         "video_backend": dataset_cfg.video_backend,
         "video_decoder_cache_size": dataset_cfg.video_decoder_cache_size,
         "depth_output_unit": dataset_cfg.depth_output_unit,
@@ -220,7 +204,6 @@ def _make_single_dataset(
             repeat=True,
             **shared_kwargs,
         )
-        _apply_imagenet_stats(dataset_cfg, streaming_dataset)
         return streaming_dataset, None  # `DatasetConfig` rejects `eval_split` with streaming
 
     train_dataset = LeRobotDataset(
@@ -230,7 +213,6 @@ def _make_single_dataset(
         storage_options=dataset_cfg.storage_options,
         **shared_kwargs,
     )
-    _apply_imagenet_stats(dataset_cfg, train_dataset)
     if not eval_episodes:
         return train_dataset, None
     eval_dataset = LeRobotDataset(
@@ -240,7 +222,6 @@ def _make_single_dataset(
         storage_options=dataset_cfg.storage_options,
         **shared_kwargs,
     )
-    _apply_imagenet_stats(dataset_cfg, eval_dataset)
     return train_dataset, eval_dataset
 
 

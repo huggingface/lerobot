@@ -13,6 +13,7 @@
 # limitations under the License.
 # keys
 import os
+import re
 from pathlib import Path
 from typing import Final
 
@@ -35,6 +36,8 @@ OBS_LANGUAGE_SUBTASK_TOKENS = OBS_LANGUAGE_SUBTASK + ".tokens"
 OBS_LANGUAGE_SUBTASK_ATTENTION_MASK = OBS_LANGUAGE_SUBTASK + ".attention_mask"
 
 PAD_TIME = "pad.time"
+# Prefix of a pad marker, which is named ``pad.{kind}.{key}`` after the feature ``key`` that it describes.
+PAD_PREFIX_RE = re.compile(r"^pad\.[a-z]+\.")
 
 ACTION = "action"
 ACTION_PREFIX = ACTION + "."

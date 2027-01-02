@@ -12,6 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .dataset_transforms import (
+    ConcatVectorsTransformStep,
+    DatasetTransformPipeline,
+    DatasetTransformStep,
+    RemoveFeaturesTransformStep,
+    RenameFeaturesTransformStep,
+    RescaleVectorsTransformStep,
+    ResizeImagesTransformStep,
+    SelectFeaturesTransformStep,
+    SelectVectorDimsTransformStep,
+    UseImagenetStatsTransformStep,
+    map_stats,
+)
 from .deprecated import (
     CoarseDropout,
     GammaCorrection,
@@ -67,6 +80,9 @@ __all__ = [
     "BatchedSharpnessJitter",
     "BatchedTransform",
     "CoarseDropout",
+    "ConcatVectorsTransformStep",
+    "DatasetTransformPipeline",
+    "DatasetTransformStep",
     "GammaCorrection",
     "GaussianNoise",
     "GaussianPatchBrightness",
@@ -79,7 +95,15 @@ __all__ = [
     "PlanckianJitter",
     "RandomShadow",
     "RandomSubsetApply",
+    "RemoveFeaturesTransformStep",
+    "RenameFeaturesTransformStep",
+    "RescaleVectorsTransformStep",
+    "ResizeImagesTransformStep",
+    "SelectFeaturesTransformStep",
+    "SelectVectorDimsTransformStep",
     "SharpnessJitter",
+    "UseImagenetStatsTransformStep",
     "make_batched_transform_from_config",
     "make_transform_from_config",
+    "map_stats",
 ]

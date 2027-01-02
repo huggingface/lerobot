@@ -158,7 +158,7 @@ def current_observation(batch: dict[str, Any], dataset: Any, rename_map: dict[st
 
 
 def profiling_stats(cfg: ProfileConfig, policy: Any, dataset: Any) -> dict:
-    stats = deepcopy(rename_stats(dataset.meta.stats, cfg.rename_map))
+    stats = deepcopy(rename_stats(dataset.schema.stats, cfg.rename_map))
     if cfg.compute_missing_quantiles:
         features = {**policy.config.input_features, **policy.config.output_features}
         for source_key in dataset.meta.stats:
@@ -329,7 +329,9 @@ def main(cfg: ProfileConfig) -> None:
         set_seed(cfg.seed or 0)
         dataset, _ = make_train_eval_datasets(cfg)
         prepare_policy_config(cfg, dataset)
-        policy = make_policy(cfg.policy, ds_meta=dataset.meta, rename_map=cfg.rename_map)
+        policy = make_policy(
+            cfg.policy, ds_schema=dataset.schema, ds_meta=dataset.meta, rename_map=cfg.rename_map
+        )
         cfg.save_pretrained(cfg.output_dir)
         saved = json.loads((cfg.output_dir / "train_config.json").read_text())
         row["configuration"] = {key: saved.get(key) for key in ("policy", "optimizer", "accelerator")}
@@ -376,7 +378,7 @@ def main(cfg: ProfileConfig) -> None:
         preprocessor.save_pretrained(cfg.output_dir / "preprocessor")
 
         def preprocess(batch: dict[str, Any]) -> Any:
-            for key in dataset.meta.camera_keys:
+            for key in dataset.schema.camera_keys:
                 if batch[key].dtype == torch.uint8:
                     batch[key] = batch[key].float() / 255
             return preprocessor(rename_batch_keys(batch, cfg.rename_map))

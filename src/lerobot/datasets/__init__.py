@@ -76,6 +76,7 @@ from .pipeline_features import aggregate_pipeline_dataset_features, create_initi
 from .pyav_utils import check_video_encoder_parameters_pyav, detect_available_encoders_pyav
 from .recipe import TrainingRecipe, render_message_turns, resolve_recipe_override
 from .sampler import EpisodeAwareSampler, compute_sampler_state
+from .schema import LeRobotDatasetSchema
 from .scores import (
     ScoreWriter,
     add_scores,
@@ -142,6 +143,7 @@ __all__ = [
     "LEGACY_TASKS_PATH",
     "LeRobotDataset",
     "LeRobotDatasetMetadata",
+    "LeRobotDatasetSchema",
     "MultiLeRobotDataset",
     "PERSISTENT_STYLES",
     "RunningQuantileStats",

@@ -8,6 +8,7 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
+import json
 from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from typing import Any
 
 import draccus
 import pytest
+import torch
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
@@ -24,8 +26,10 @@ from lerobot.datasets import factory
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.storage import is_bucket_root
 from lerobot.datasets.streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
-from lerobot.policies import PI05Config
+from lerobot.policies import PI05Config, make_policy, make_pre_post_processors
+from lerobot.scripts.lerobot_train import _preprocess_dataset_batch
 from lerobot.transforms import ImageTransformsConfig
+from lerobot.utils.constants import ACTION, IMAGENET_STATS, OBS_STATE
 from tests.fixtures.constants import DUMMY_REPO_ID
 
 pytestmark = pytest.mark.dataset
@@ -325,3 +329,54 @@ def test_make_train_eval_datasets_splits_without_building_full_dataset(
     assert eval_dataset.episodes == [4, 5]
     assert train_dataset.image_transforms is not None
     assert eval_dataset.image_transforms is None
+
+
+@pytest.mark.parametrize(("streaming", "num_workers"), [(False, 0), (True, 0), (True, 1)])
+def test_policy_trains_on_the_transformed_samples(
+    tmp_path: Path, lerobot_dataset_factory, streaming: bool, num_workers: int
+) -> None:
+    root = tmp_path / "dataset"
+    source = lerobot_dataset_factory(root=root, total_episodes=2, total_frames=40, use_videos=False)
+    top = "observation.images.top"
+    transforms = [
+        {"type": "rename_features", "rename_map": {"state": OBS_STATE, "laptop": top}},
+        {"type": "remove_features", "keys": ["phone"]},
+        {"type": "select_vector_dims", "keys": [OBS_STATE, ACTION], "indices": [5, 0]},
+        {"type": "resize_images", "keys": [top], "size": [32, 48]},
+        {"type": "use_imagenet_stats"},
+    ]
+    cfg = draccus.parse(
+        TrainPipelineConfig,
+        args=[
+            f"--dataset.repo_id={DUMMY_REPO_ID}",
+            f"--dataset.root={root}",
+            f"--dataset.streaming={streaming}",
+            f"--dataset.transforms={json.dumps(transforms)}",
+            "--dataset.image_transforms.enable=true",
+            "--policy.type=act",
+            "--policy.device=cpu",
+            "--policy.chunk_size=4",
+            "--policy.n_action_steps=4",
+            "--policy.dim_model=32",
+            "--policy.pretrained_backbone_weights=null",
+        ],
+    )
+
+    dataset, _ = factory.make_train_eval_datasets(cfg)
+    batch = next(iter(torch.utils.data.DataLoader(dataset, batch_size=2, num_workers=num_workers)))
+    frame, images = source[int(batch["index"][0])], batch[top]
+    assert batch[OBS_STATE][0].equal(frame["state"][[5, 0]])
+    assert batch[ACTION][0, 0].equal(frame[ACTION][[5, 0]])
+    assert images.shape == (2, 3, 32, 48)
+    assert "phone" not in batch
+    # The schema describes these samples, and the metadata still describes the stored files.
+    assert dataset.schema.camera_keys == [top]
+    assert dataset.meta.camera_keys == ["laptop", "phone"]
+
+    policy = make_policy(cfg.policy, ds_schema=dataset.schema, ds_meta=dataset.meta)
+    preprocessor, _ = make_pre_post_processors(cfg.policy, dataset_stats=dataset.schema.stats)
+    batch = _preprocess_dataset_batch(batch, dataset.schema.camera_keys, cfg.rename_map, preprocessor)
+    mean, std = (torch.tensor(IMAGENET_STATS[name]) for name in ("mean", "std"))
+    torch.testing.assert_close(batch[top], (images - mean) / std)
+    loss, _ = policy.forward(batch)
+    assert loss.isfinite()
