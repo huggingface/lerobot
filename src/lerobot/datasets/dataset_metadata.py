@@ -15,10 +15,10 @@
 # limitations under the License.
 import contextlib
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from copy import deepcopy
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import packaging.version
@@ -64,6 +64,34 @@ from .video_utils import get_video_info
 logger = logging.getLogger(__name__)
 
 CODEBASE_VERSION = "v3.0"
+_REQUIRED_STAT_KEYS = frozenset({"mean", "std", "min", "max", "count"})
+
+
+def _extract_episode_stats_from_row(
+    row: dict[str, Any],
+    features: dict[str, dict],
+) -> dict[str, dict[str, np.ndarray]]:
+    """Extract per-feature numpy statistics from a single episode metadata row."""
+    episode_stats: dict[str, dict[str, np.ndarray]] = {}
+    for col, raw_value in row.items():
+        if not col.startswith("stats/") or raw_value is None:
+            continue
+        feature_name, separator, stat_name = col.removeprefix("stats/").rpartition("/")
+        if not separator or not feature_name or not stat_name or feature_name not in features:
+            continue
+
+        feature_dtype = features[feature_name]["dtype"]
+        if feature_dtype in ("image", "video") and stat_name != "count":
+            # Image/video stats are stored channel-first as (C, 1, 1).
+            arr = np.asarray(raw_value, dtype=np.float64).reshape(-1, 1, 1)
+        else:
+            arr = np.atleast_1d(np.asarray(raw_value))
+
+        episode_stats.setdefault(feature_name, {})[stat_name] = arr
+
+    if any(not _REQUIRED_STAT_KEYS.issubset(ft_stats) for ft_stats in episode_stats.values()):
+        return {}
+    return episode_stats
 
 
 class LeRobotDatasetMetadata:
@@ -468,6 +496,114 @@ class LeRobotDatasetMetadata:
             self.stats[key] = {
                 stat: value if stat == "count" else value * factor for stat, value in self.stats[key].items()
             }
+
+    def recompute_stats_for_episodes(self, episode_indices: Sequence[int]) -> None:
+        """Recompute ``self.stats`` in place from per-episode parquet stats for a strict episode subset.
+
+        Leaves ``self.stats`` unchanged when ``episode_indices`` covers the full dataset, is empty,
+        or when per-episode ``stats/*`` columns are unavailable (logging a warning in that fallback case).
+        """
+        if self.episodes is None or self.total_episodes == 0:
+            return
+
+        selected = list(
+            dict.fromkeys(int(idx) for idx in episode_indices if 0 <= int(idx) < self.total_episodes)
+        )
+        if not selected or len(selected) >= self.total_episodes:
+            return
+
+        column_names = set(self.episodes.column_names)
+        if "meta/episodes/chunk_index" not in column_names or "meta/episodes/file_index" not in column_names:
+            logger.warning(
+                "Cannot recompute subset stats for %s: episode metadata lacks chunk/file index columns. "
+                "Keeping global dataset stats.",
+                self.repo_id,
+            )
+            return
+
+        if len(self.episodes) < self.total_episodes:
+            logger.warning(
+                "Cannot recompute subset stats for %s: episode metadata has %d rows for %d total episodes. "
+                "Keeping global dataset stats.",
+                self.repo_id,
+                len(self.episodes),
+                self.total_episodes,
+            )
+            return
+
+        episodes_by_file: dict[tuple[int, int], set[int]] = {}
+        for ep_idx in selected:
+            ep = self.episodes[ep_idx]
+            file_key = (int(ep["meta/episodes/chunk_index"]), int(ep["meta/episodes/file_index"]))
+            episodes_by_file.setdefault(file_key, set()).add(ep_idx)
+
+        per_episode_stats: list[dict[str, dict[str, np.ndarray]]] = []
+        for (chunk_idx, file_idx), target_episodes in episodes_by_file.items():
+            parquet_path = self.root / DEFAULT_EPISODES_PATH.format(
+                chunk_index=chunk_idx, file_index=file_idx
+            )
+            if not parquet_path.exists():
+                logger.warning(
+                    "Cannot recompute subset stats for %s: episode metadata file %s does not exist. "
+                    "Keeping global dataset stats.",
+                    self.repo_id,
+                    parquet_path,
+                )
+                return
+
+            schema_names = pq.read_schema(parquet_path).names
+            stats_cols = [col for col in schema_names if col.startswith("stats/")]
+            if "episode_index" not in schema_names or not stats_cols:
+                logger.warning(
+                    "Cannot recompute subset stats for %s: %s has no per-episode stats columns. "
+                    "Keeping global dataset stats.",
+                    self.repo_id,
+                    parquet_path,
+                )
+                return
+
+            table = pq.read_table(parquet_path, columns=["episode_index", *stats_cols])
+            for row in table.to_pylist():
+                if int(row["episode_index"]) not in target_episodes:
+                    continue
+                ep_stats = _extract_episode_stats_from_row(row, self.features)
+                if ep_stats:
+                    per_episode_stats.append(ep_stats)
+
+        if len(per_episode_stats) != len(selected):
+            logger.warning(
+                "Cannot recompute subset stats for %s: expected stats for %d episodes, found %d. "
+                "Keeping global dataset stats.",
+                self.repo_id,
+                len(selected),
+                len(per_episode_stats),
+            )
+            return
+
+        recomputed = aggregate_stats(per_episode_stats)
+        if self.stats is not None:
+            preserved_features: list[str] = []
+            preserved_keys: dict[str, list[str]] = {}
+            for feature, global_ft_stats in self.stats.items():
+                if feature not in recomputed:
+                    recomputed[feature] = global_ft_stats
+                    preserved_features.append(feature)
+                    continue
+                missing_keys = [k for k in global_ft_stats if k not in recomputed[feature]]
+                if missing_keys:
+                    for k in missing_keys:
+                        recomputed[feature][k] = global_ft_stats[k]
+                    preserved_keys[feature] = missing_keys
+            if preserved_features or preserved_keys:
+                logger.warning(
+                    "Episode metadata parquets for %s do not include all global stats; preserved "
+                    "missing features %s and stat keys %s from global meta/stats.json.",
+                    self.repo_id,
+                    preserved_features,
+                    preserved_keys,
+                )
+
+        self.stats = recomputed
 
     @property
     def camera_keys(self) -> list[str]:
