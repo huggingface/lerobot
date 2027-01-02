@@ -58,10 +58,10 @@ def make_env_pre_post_processors(
     Create preprocessor and postprocessor pipelines for environment observations.
 
     Returns a tuple of (preprocessor, postprocessor). By default, delegates to
-    ``env_cfg.get_env_processors()``.  The XVLAConfig and Cosmos3Config overrides for LIBERO environments
-    stay here because they depend on the *policy* config, not the env config.
+    ``env_cfg.get_env_processors()``.  The XVLAConfig, Cosmos3Config and SanaRobotConfig overrides for LIBERO
+    environments stay here because they depend on the *policy* config, not the env config.
     """
-    from lerobot.policies import Cosmos3Config, XVLAConfig
+    from lerobot.policies import Cosmos3Config, SanaRobotConfig, XVLAConfig
 
     if isinstance(policy_cfg, XVLAConfig) and isinstance(env_cfg, LiberoEnvConfig):
         from lerobot.policies import make_xvla_libero_pre_post_processors
@@ -72,6 +72,13 @@ def make_env_pre_post_processors(
         from lerobot.policies import make_cosmos3_libero_pre_post_processors
 
         return make_cosmos3_libero_pre_post_processors()
+
+    if isinstance(policy_cfg, SanaRobotConfig) and isinstance(env_cfg, LiberoEnvConfig):
+        from lerobot.policies.sana_robot.processor_sana_robot import (
+            make_sana_robot_libero_pre_post_processors,
+        )
+
+        return make_sana_robot_libero_pre_post_processors()
 
     return env_cfg.get_env_processors()
 
