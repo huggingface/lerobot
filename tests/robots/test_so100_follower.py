@@ -19,9 +19,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from lerobot.robots.bi_so_follower import BiSOFollower, BiSOFollowerConfig
 from lerobot.robots.so_follower import (
     SO100Follower,
     SO100FollowerConfig,
+    SOFollowerConfig,
 )
 
 
@@ -162,3 +164,87 @@ def test_configure_writes_position_pid_coefficients():
     bus_mock.write.assert_any_call("P_Coefficient", "shoulder_pan", 32)
     bus_mock.write.assert_any_call("I_Coefficient", "shoulder_pan", 1)
     bus_mock.write.assert_any_call("D_Coefficient", "shoulder_pan", 16)
+
+
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ({}, (500, 250, 25)),
+        (
+            {
+                "gripper_max_torque_limit": 800,
+                "gripper_protection_current": 320,
+                "gripper_overload_torque": 60,
+            },
+            (800, 320, 60),
+        ),
+    ],
+)
+def test_configure_writes_gripper_protection(overrides, expected):
+    bus_mock = _make_bus_mock()
+    bus_mock.motors = ["shoulder_pan", "gripper"]
+    robot = MagicMock()
+    robot.bus = bus_mock
+    robot.config = SO100FollowerConfig(port="/dev/null", **overrides)
+
+    SO100Follower.configure(robot)
+
+    registers = ("Max_Torque_Limit", "Protection_Current", "Overload_Torque")
+    for register, value in zip(registers, expected, strict=True):
+        bus_mock.write.assert_any_call(register, "gripper", value)
+    written = {(c.args[0], c.args[1]) for c in bus_mock.write.call_args_list}
+    assert not {(register, "shoulder_pan") for register in registers} & written
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("gripper_max_torque_limit", 1001),
+        ("gripper_protection_current", 512),
+        ("gripper_overload_torque", 101),
+        ("gripper_overload_torque", -1),
+    ],
+)
+def test_gripper_protection_out_of_range_raises(field, value):
+    with pytest.raises(ValueError, match=field):
+        SO100FollowerConfig(port="/dev/null", **{field: value})
+
+
+@pytest.mark.parametrize("real_bus", [False, True])
+def test_bimanual_gripper_protection_keeps_each_arms_config(tmp_path, real_bus):
+    config = BiSOFollowerConfig(
+        calibration_dir=tmp_path,
+        left_arm_config=SOFollowerConfig(
+            port="/dev/left",
+            gripper_max_torque_limit=400,
+            gripper_protection_current=200,
+            gripper_overload_torque=20,
+        ),
+        right_arm_config=SOFollowerConfig(
+            port="/dev/right",
+            gripper_max_torque_limit=450,
+            gripper_protection_current=225,
+            gripper_overload_torque=23,
+        ),
+    )
+    # The base CI tier does not install RustyPot. Exercise dual-arm construction
+    # in both environments, without opening either port.
+    if real_bus:
+        pytest.importorskip("rustypot")
+        robot = BiSOFollower(config)
+    else:
+        with patch(
+            "lerobot.robots.so_follower.so_follower.SerialMotorsBus", side_effect=lambda **_: _make_bus_mock()
+        ):
+            robot = BiSOFollower(config)
+    for arm, expected in ((robot.left_arm, (400, 200, 20)), (robot.right_arm, (450, 225, 23))):
+        assert not arm.is_connected
+        assert (
+            arm.config.gripper_max_torque_limit,
+            arm.config.gripper_protection_current,
+            arm.config.gripper_overload_torque,
+        ) == expected
+        if real_bus:
+            # Main now uses RustyPot; verify the STS3215 definition resolves these registers.
+            for register in ("Max_Torque_Limit", "Protection_Current", "Overload_Torque"):
+                assert arm.bus._has_register("gripper", register)
