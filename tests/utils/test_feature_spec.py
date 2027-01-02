@@ -14,6 +14,8 @@
 
 """Feature schemas and the validation of values against them."""
 
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -50,3 +52,20 @@ def test_an_invalid_feature_is_named_in_its_error(invalid):
     valid = {"name": "observation.state", "shape": (2,), "dtype": "float32", "semantics": "state-v1"}
     with pytest.raises(ValueError, match="'observation.state'"):
         FeatureSpec(**{**valid, **invalid})
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ["", b"\x02\x03", bytearray([2, 3]), {2, 3}, frozenset({2, 3}), {2: "rows", 3: "cols"}, {}, None, 2],
+)
+def test_shape_rejects_unordered_or_non_sequence_metadata(shape: Any) -> None:
+    with pytest.raises(ValueError, match="Feature 'observation.state':.*shape"):
+        FeatureSpec("observation.state", shape, "float32", semantics="state-v1")
+
+
+@pytest.mark.parametrize("shape", [(2, 3), [2, 3], (), []])
+def test_shape_accepts_ordered_dimensions_and_scalars(shape: tuple[int, ...] | list[int]) -> None:
+    feature = FeatureSpec("observation.state", shape, "float32", semantics="state-v1")
+
+    assert feature.shape == tuple(shape)
+    validate_array(np.zeros(tuple(shape), dtype=np.float32), feature)
