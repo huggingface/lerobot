@@ -15,6 +15,7 @@
 import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import nn
+from torch._subclasses import FakeTensor
 from transformers.generation import GenerationMixin
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.models.qwen2.configuration_qwen2 import Qwen2Config
@@ -103,10 +104,14 @@ class Qwen2FusedExperts(nn.Module):
         wgu: [E, H, 2I] — gate/up concatenated, transposed for bmm.
         wd:  [E, I, H] — down projection transposed.
         Cached inference-only, keyed on parameter versions (in-place updates such as
-        optimizer.step or load_state_dict bump ``_version``); rebuilt each call under
-        autograd so gradients flow into the Parameters.
+        load_state_dict bump ``_version``); rebuilt each call under autograd so gradients
+        flow into the Parameters, and in a ``torch.export`` trace, where the versions start
+        at 0 again.
         """
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() and self.gate_proj.requires_grad:
+            # An optimizer step may follow. A fused one and FSDP2 change the weights without a new version.
+            self.clear_inference_cache()
+        if torch.is_grad_enabled() or isinstance(self.gate_proj, FakeTensor):
             return (
                 torch.cat([self.gate_proj, self.up_proj], dim=1).transpose(1, 2),
                 self.down_proj.transpose(1, 2),
