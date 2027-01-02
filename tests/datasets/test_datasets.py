@@ -33,7 +33,7 @@ from torchvision.transforms import v2
 from lerobot.configs import VALID_VIDEO_CODECS, VideoEncoderConfig
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.datasets import make_dataset
+from lerobot.datasets import make_train_eval_datasets
 from lerobot.datasets.feature_utils import get_hf_features_from_features
 from lerobot.datasets.image_writer import image_array_to_pil_image
 from lerobot.datasets.io_utils import hf_transform_to_torch
@@ -618,7 +618,7 @@ def test_factory(env_name, repo_id, policy_name):
         policy=make_policy_config(policy_name),
     )
 
-    dataset = make_dataset(cfg)
+    dataset, _ = make_train_eval_datasets(cfg)
     delta_timestamps = dataset.delta_timestamps
     camera_keys = dataset.meta.camera_keys
 

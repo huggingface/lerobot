@@ -36,7 +36,7 @@ from torch.utils.data import default_collate
 from lerobot.configs import parser
 from lerobot.configs.parallelism import world_size_from_env
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.datasets import make_dataset
+from lerobot.datasets import make_train_eval_datasets
 from lerobot.datasets.compute_stats import RunningQuantileStats
 from lerobot.distributed.factory import make_accelerator
 from lerobot.optim.factory import make_optimizer_and_scheduler
@@ -331,7 +331,7 @@ def main(cfg: ProfileConfig) -> None:
         if accelerator.device.type != device.type:
             raise ValueError(f"Requested {device}, accelerator selected {accelerator.device}")
         set_seed(cfg.seed or 0)
-        dataset = make_dataset(cfg)
+        dataset, _ = make_train_eval_datasets(cfg)
         prepare_policy_config(cfg, dataset)
         policy = make_policy(cfg.policy, ds_meta=dataset.meta, rename_map=cfg.rename_map)
         cfg.save_pretrained(cfg.output_dir)

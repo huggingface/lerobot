@@ -141,6 +141,17 @@ def _migrate_legacy_rabc_fields(config: dict[str, Any]) -> dict[str, Any] | None
     return migrated_config
 
 
+def _migrate_legacy_tolerance_s(config: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the payload with a top-level ``tolerance_s`` moved into ``dataset``, or None if absent."""
+    if "tolerance_s" not in config:
+        return None
+    migrated_config = dict(config)
+    tolerance_s = migrated_config.pop("tolerance_s")
+    if isinstance(migrated_config.get("dataset"), dict):
+        migrated_config["dataset"] = {"tolerance_s": tolerance_s, **migrated_config["dataset"]}
+    return migrated_config
+
+
 @dataclass
 class TrainPipelineConfig(HubMixin):
     dataset: DatasetConfig
@@ -184,7 +195,6 @@ class TrainPipelineConfig(HubMixin):
     eval_steps: int = 0
     # Cap on total eval samples, split uniformly across tasks (0 = use all held-out data).
     max_eval_samples: int = 0
-    tolerance_s: float = 1e-4
     save_checkpoint: bool = True
     # Checkpoint is saved every `save_freq` training iterations and after the last training step.
     # A non-positive value disables periodic saving, keeping only the final checkpoint.
@@ -522,8 +532,9 @@ class TrainPipelineConfig(HubMixin):
                 )
 
         cli_args = kwargs.pop("cli_args", [])
-        # Legacy migrations (RA-BC fields, pre-Trackio `wandb` section) only apply to framework-saved
-        # checkpoints (always JSON). Hand-written YAML/TOML configs are expected to use the current schema.
+        # Legacy migrations (RA-BC fields, pre-Trackio `wandb` section, `tolerance_s`) only apply
+        # to framework-saved checkpoints (always JSON). Hand-written YAML/TOML configs are expected to use
+        # the current schema.
         if config_file is not None and config_file.endswith(".json"):
             with open(config_file) as f:
                 config = json.load(f)
@@ -532,7 +543,11 @@ class TrainPipelineConfig(HubMixin):
                 # Reset before draccus constructs nested configs: their __post_init__
                 # may load custom tokenizer code. Explicit CLI overrides apply below.
                 updated = sanitize_checkpoint_consent(config)
-            for migrate in (_migrate_legacy_rabc_fields, _migrate_legacy_wandb_section):
+            for migrate in (
+                _migrate_legacy_rabc_fields,
+                _migrate_legacy_wandb_section,
+                _migrate_legacy_tolerance_s,
+            ):
                 migrated_config = migrate(config)
                 if migrated_config is not None:
                     config, updated = migrated_config, True

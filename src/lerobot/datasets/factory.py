@@ -15,18 +15,16 @@
 # limitations under the License.
 import logging
 import math
-from pprint import pformat
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from lerobot.configs import PreTrainedConfig, RewardModelConfig
+from lerobot.configs import DatasetConfig, PreTrainedConfig, RewardModelConfig
 from lerobot.transforms import ImageTransforms
 from lerobot.utils.constants import ACTION, IMAGENET_STATS, OBS_IMAGE, OBS_PREFIX, OBS_STATE, REWARD
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
-from .multi_dataset import MultiLeRobotDataset
 from .storage import DEFAULT_STORAGE_FORMAT, is_bucket_root, load_dataset_metadata
 from .streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
 from .utils import resolve_episode_indices
@@ -106,217 +104,182 @@ def resolve_delta_timestamps(
     return delta_timestamps
 
 
-def make_dataset(cfg: "TrainPipelineConfig") -> LeRobotDataset | StreamingLeRobotDataset:
-    """Handles the logic of setting up delta timestamps and image transforms before creating a dataset.
+def _resolve_train_eval_episodes(
+    dataset_cfg: DatasetConfig, ds_meta: LeRobotDatasetMetadata
+) -> tuple[list[int] | None, list[int]]:
+    """Select the episodes to train on, and hold out the last `eval_split` of them per task for evaluation.
 
-    Args:
-        cfg (TrainPipelineConfig): A TrainPipelineConfig config which contains a DatasetConfig and a PreTrainedConfig.
-
-    Raises:
-        NotImplementedError: The MultiLeRobotDataset is currently deactivated.
-
-    Returns:
-        LeRobotDataset | StreamingLeRobotDataset: a StreamingLeRobotDataset when `cfg.dataset.streaming` is set.
+    The train episodes are `None` when the dataset is read as a whole.
     """
-    # On the "gpu" backend the workers only decode; lerobot-train augments each batch on the policy device.
-    image_transforms_cfg = cfg.dataset.image_transforms
-    image_transforms = (
-        ImageTransforms(image_transforms_cfg)
-        if image_transforms_cfg.enable and image_transforms_cfg.backend == "dataloader"
-        else None
+    episodes = resolve_episode_indices(
+        dataset_cfg.episodes, ds_meta.total_episodes, dataset_cfg.exclude_episodes
     )
+    if dataset_cfg.eval_split == 0.0:
+        return episodes, []
 
-    if isinstance(cfg.dataset.repo_id, str):
-        root = cfg.dataset.root
-        repo_type = cfg.dataset.repo_type
-        if cfg.dataset.streaming and is_bucket_root(cfg.dataset.repo_id, root):
-            root, repo_type = None, "bucket"
-        # Storage-aware loader: same as LeRobotDatasetMetadata(...), plus support
-        # for datasets whose root is an object-store URI (e.g. ``hf://``).
-        ds_meta = load_dataset_metadata(
-            cfg.dataset.repo_id,
-            root=root,
-            revision=cfg.dataset.revision,
-            repo_type=repo_type,
-            storage_options=cfg.dataset.storage_options,
-            subfolder=cfg.dataset.subfolder,
-        )
-        delta_timestamps = resolve_delta_timestamps(cfg.trainable_config, ds_meta, cfg.rename_map)
-        episodes = resolve_episode_indices(
-            cfg.dataset.episodes, ds_meta.total_episodes, cfg.dataset.exclude_episodes
-        )
-        if cfg.dataset.streaming and ds_meta.storage_format != DEFAULT_STORAGE_FORMAT:
-            raise ValueError(
-                f"dataset.streaming=True is not supported for storage_format="
-                f"{ds_meta.storage_format!r}: StreamingLeRobotDataset only reads the default "
-                f"{DEFAULT_STORAGE_FORMAT!r} layout. Note that some formats (e.g. 'lance') "
-                "support remote map-style access without streaming mode."
-            )
-        if not cfg.dataset.streaming:
-            if repo_type == "bucket" and ds_meta.storage_format == DEFAULT_STORAGE_FORMAT:
-                raise ValueError(
-                    f"repo_type='bucket' is streaming-only for the default {DEFAULT_STORAGE_FORMAT!r} "
-                    "storage format: set dataset.streaming=true to train from an HF Storage Bucket."
-                )
-            dataset = LeRobotDataset(
-                cfg.dataset.repo_id,
-                root=root,
-                episodes=episodes,
-                delta_timestamps=delta_timestamps,
-                image_transforms=image_transforms,
-                revision=cfg.dataset.revision,
-                video_backend=cfg.dataset.video_backend,
-                return_uint8=True,
-                depth_output_unit=cfg.dataset.depth_output_unit,
-                tolerance_s=cfg.tolerance_s,
-                repo_type=repo_type,
-                video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
-                storage_options=cfg.dataset.storage_options,
-                subfolder=cfg.dataset.subfolder,
-            )
-        else:
-            dataset = StreamingLeRobotDataset(
-                cfg.dataset.repo_id,
-                root=root,
-                episodes=episodes,
-                delta_timestamps=delta_timestamps,
-                image_transforms=image_transforms,
-                revision=cfg.dataset.revision,
-                seed=cfg.seed if cfg.seed is not None else DEFAULT_STREAMING_SEED,
-                max_num_shards=max(1, cfg.num_workers),
-                tolerance_s=cfg.tolerance_s,
-                return_uint8=True,
-                depth_output_unit=cfg.dataset.depth_output_unit,
-                video_backend=cfg.dataset.video_backend,
-                episode_pool_size=cfg.dataset.streaming_episode_pool_size,
-                sampling_strategy=cfg.dataset.streaming_sampling_strategy,
-                prefetch_episodes=cfg.dataset.streaming_prefetch_episodes,
-                byte_budget_gb=cfg.dataset.streaming_byte_budget_gb,
-                decode_threads=cfg.dataset.streaming_decode_threads,
-                decoded_queue_size=cfg.dataset.streaming_decoded_queue_size,
-                video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
-                native_http_connections=cfg.dataset.streaming_native_http_connections,
-                native_http_subranges=cfg.dataset.streaming_native_http_subranges,
-                sidecar_lock_timeout_s=cfg.dataset.streaming_sidecar_lock_timeout_s,
-                repeat=True,
-                repo_type=repo_type,
-                subfolder=cfg.dataset.subfolder,
-            )
-    else:
-        raise NotImplementedError("The MultiLeRobotDataset isn't supported for now.")
-        dataset = MultiLeRobotDataset(
-            cfg.dataset.repo_id,
-            # TODO(aliberts): add proper support for multi dataset
-            # delta_timestamps=delta_timestamps,
-            image_transforms=image_transforms,
-            video_backend=cfg.dataset.video_backend,
-        )
-        logger.info(
-            "Multiple datasets were provided. Applied the following index mapping to the provided datasets: "
-            f"{pformat(dataset.repo_id_to_index, indent=2)}"
-        )
-
-    if cfg.dataset.use_imagenet_stats:
-        for key in dataset.meta.camera_keys:
-            if key in dataset.meta.depth_keys:
-                continue  # Exclude depth keys from ImageNet stats
-            dataset.meta.stats.setdefault(key, {})
-            for stats_type, stats in IMAGENET_STATS.items():
-                dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
-
-    return dataset
-
-
-def make_train_eval_datasets(
-    cfg: "TrainPipelineConfig",
-) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
-    """Create train and optional eval datasets by splitting episodes based on eval_split.
-
-    The last ceil(n_episodes * eval_split) episodes per task are held out for evaluation.
-    If eval_split == 0.0, returns (full_dataset, None).
-    """
-    full_dataset = make_dataset(cfg)
-
-    if cfg.dataset.eval_split == 0.0:
-        return full_dataset, None
-
-    base_episodes = (
-        full_dataset.episodes if full_dataset.episodes is not None else list(range(full_dataset.num_episodes))
-    )
-
-    episode_tasks = full_dataset.meta.episodes["tasks"]
+    if episodes is None:
+        episodes = list(range(ds_meta.total_episodes))
+    # `ds_meta.episodes` is None for an empty dataset.
+    episode_tasks = ds_meta.episodes["tasks"] if episodes else []
     task_to_episodes: dict[str, list[int]] = {}
-    for ep_idx in base_episodes:
+    for ep_idx in episodes:
         task_key = episode_tasks[ep_idx][0] if episode_tasks[ep_idx] else ""
         task_to_episodes.setdefault(task_key, []).append(ep_idx)
 
-    train_episodes, eval_episodes = [], []
+    train_episodes: list[int] = []
+    eval_episodes: list[int] = []
     for eps in task_to_episodes.values():
-        n_eval = math.ceil(len(eps) * cfg.dataset.eval_split)
+        n_eval = math.ceil(len(eps) * dataset_cfg.eval_split)
         train_episodes.extend(eps[: len(eps) - n_eval])
         eval_episodes.extend(eps[len(eps) - n_eval :])
 
     if not train_episodes:
         raise ValueError(
-            f"eval_split={cfg.dataset.eval_split} leaves 0 training episodes from {len(base_episodes)} total."
+            f"eval_split={dataset_cfg.eval_split} leaves 0 training episodes from {len(episodes)} total."
         )
-
     logger.info(
         f"Train/eval split: {len(train_episodes)} train, {len(eval_episodes)} eval "
-        f"(eval_split={cfg.dataset.eval_split}, {len(task_to_episodes)} tasks)"
+        f"(eval_split={dataset_cfg.eval_split})"
     )
+    return train_episodes, eval_episodes
 
-    delta_timestamps = resolve_delta_timestamps(cfg.trainable_config, full_dataset.meta, cfg.rename_map)
 
-    # On the "gpu" backend the workers only decode; lerobot-train augments each batch on the policy device.
-    image_transforms_cfg = cfg.dataset.image_transforms
-    train_image_transforms = (
-        ImageTransforms(image_transforms_cfg)
-        if image_transforms_cfg.enable and image_transforms_cfg.backend == "dataloader"
-        else None
+def _load_metadata(dataset_cfg: DatasetConfig) -> LeRobotDatasetMetadata:
+    """Load dataset metadata and validate storage mode compatibility."""
+    root = dataset_cfg.root
+    repo_type = dataset_cfg.repo_type
+    if dataset_cfg.streaming and is_bucket_root(dataset_cfg.repo_id, root):
+        root, repo_type = None, "bucket"
+    # Storage-aware loader: same as LeRobotDatasetMetadata(...), plus support
+    # for datasets whose root is an object-store URI (e.g. ``hf://``).
+    ds_meta = load_dataset_metadata(
+        dataset_cfg.repo_id,
+        root=root,
+        revision=dataset_cfg.revision,
+        repo_type=repo_type,
+        storage_options=dataset_cfg.storage_options,
+        subfolder=dataset_cfg.subfolder,
     )
+    if dataset_cfg.streaming and ds_meta.storage_format != DEFAULT_STORAGE_FORMAT:
+        raise ValueError(
+            f"dataset.streaming=True is not supported for storage_format="
+            f"{ds_meta.storage_format!r}: StreamingLeRobotDataset only reads the default "
+            f"{DEFAULT_STORAGE_FORMAT!r} layout. Note that some formats (e.g. 'lance') "
+            "support remote map-style access without streaming mode."
+        )
+    if (
+        not dataset_cfg.streaming
+        and repo_type == "bucket"
+        and ds_meta.storage_format == DEFAULT_STORAGE_FORMAT
+    ):
+        raise ValueError(
+            f"repo_type='bucket' is streaming-only for the default {DEFAULT_STORAGE_FORMAT!r} "
+            "storage format: set dataset.streaming=true to train from an HF Storage Bucket."
+        )
+    return ds_meta
+
+
+def _make_image_transforms(dataset_cfg: DatasetConfig) -> ImageTransforms | None:
+    """Create the augmentations that run in the DataLoader workers.
+
+    On the "gpu" backend the workers only decode, and lerobot-train augments each batch on the policy device.
+    """
+    cfg = dataset_cfg.image_transforms
+    return ImageTransforms(cfg) if cfg.enable and cfg.backend == "dataloader" else None
+
+
+def _apply_imagenet_stats(
+    dataset_cfg: DatasetConfig, dataset: LeRobotDataset | StreamingLeRobotDataset
+) -> None:
+    """Replace the statistics of the RGB cameras with those of ImageNet if `use_imagenet_stats` is set."""
+    if not dataset_cfg.use_imagenet_stats:
+        return
+    for key in dataset.meta.camera_keys:
+        if key in dataset.meta.depth_keys:
+            continue  # Exclude depth keys from ImageNet stats
+        dataset.meta.stats.setdefault(key, {})
+        for stats_type, stats in IMAGENET_STATS.items():
+            dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
+
+
+def _make_single_dataset(
+    dataset_cfg: DatasetConfig,
+    model_cfg: PreTrainedConfig | RewardModelConfig,
+    *,
+    rename_map: dict[str, str],
+    seed: int | None,
+    num_workers: int,
+) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
+    """Build the training dataset of `dataset_cfg`, and the eval dataset when `eval_split > 0.0`."""
+    ds_meta = _load_metadata(dataset_cfg)
+    delta_timestamps = resolve_delta_timestamps(model_cfg, ds_meta, rename_map)
+    train_episodes, eval_episodes = _resolve_train_eval_episodes(dataset_cfg, ds_meta)
+    image_transforms = _make_image_transforms(dataset_cfg)
+
+    # The same for both dataset classes, and for the train and eval datasets.
+    shared_kwargs: dict[str, Any] = {
+        "root": dataset_cfg.root,
+        "revision": dataset_cfg.revision,
+        "repo_type": dataset_cfg.repo_type,
+        "subfolder": dataset_cfg.subfolder,
+        "delta_timestamps": delta_timestamps,
+        "tolerance_s": dataset_cfg.tolerance_s,
+        "video_backend": dataset_cfg.video_backend,
+        "video_decoder_cache_size": dataset_cfg.video_decoder_cache_size,
+        "depth_output_unit": dataset_cfg.depth_output_unit,
+        "return_uint8": True,
+    }
+    if dataset_cfg.streaming:
+        streaming_dataset = StreamingLeRobotDataset(
+            dataset_cfg.repo_id,
+            episodes=train_episodes,
+            image_transforms=image_transforms,
+            seed=seed if seed is not None else DEFAULT_STREAMING_SEED,
+            max_num_shards=max(1, num_workers),
+            episode_pool_size=dataset_cfg.streaming_episode_pool_size,
+            sampling_strategy=dataset_cfg.streaming_sampling_strategy,
+            prefetch_episodes=dataset_cfg.streaming_prefetch_episodes,
+            byte_budget_gb=dataset_cfg.streaming_byte_budget_gb,
+            decode_threads=dataset_cfg.streaming_decode_threads,
+            decoded_queue_size=dataset_cfg.streaming_decoded_queue_size,
+            native_http_connections=dataset_cfg.streaming_native_http_connections,
+            native_http_subranges=dataset_cfg.streaming_native_http_subranges,
+            sidecar_lock_timeout_s=dataset_cfg.streaming_sidecar_lock_timeout_s,
+            repeat=True,
+            **shared_kwargs,
+        )
+        _apply_imagenet_stats(dataset_cfg, streaming_dataset)
+        return streaming_dataset, None  # `DatasetConfig` rejects `eval_split` with streaming
 
     train_dataset = LeRobotDataset(
-        cfg.dataset.repo_id,
-        root=cfg.dataset.root,
+        dataset_cfg.repo_id,
         episodes=train_episodes,
-        delta_timestamps=delta_timestamps,
-        image_transforms=train_image_transforms,
-        depth_output_unit=cfg.dataset.depth_output_unit,
-        revision=cfg.dataset.revision,
-        video_backend=cfg.dataset.video_backend,
-        return_uint8=True,
-        tolerance_s=cfg.tolerance_s,
-        repo_type=cfg.dataset.repo_type,
-        video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
-        storage_options=cfg.dataset.storage_options,
-        subfolder=cfg.dataset.subfolder,
+        image_transforms=image_transforms,
+        storage_options=dataset_cfg.storage_options,
+        **shared_kwargs,
     )
-
+    _apply_imagenet_stats(dataset_cfg, train_dataset)
+    if not eval_episodes:
+        return train_dataset, None
     eval_dataset = LeRobotDataset(
-        cfg.dataset.repo_id,
-        root=cfg.dataset.root,
+        dataset_cfg.repo_id,
         episodes=eval_episodes,
-        delta_timestamps=delta_timestamps,
         image_transforms=None,
-        depth_output_unit=cfg.dataset.depth_output_unit,
-        revision=cfg.dataset.revision,
-        video_backend=cfg.dataset.video_backend,
-        return_uint8=True,
-        tolerance_s=cfg.tolerance_s,
-        repo_type=cfg.dataset.repo_type,
-        video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
-        storage_options=cfg.dataset.storage_options,
-        subfolder=cfg.dataset.subfolder,
+        storage_options=dataset_cfg.storage_options,
+        **shared_kwargs,
     )
-
-    if cfg.dataset.use_imagenet_stats:
-        for ds in (train_dataset, eval_dataset):
-            for key in ds.meta.camera_keys:
-                if key in ds.meta.depth_keys:
-                    continue
-                ds.meta.stats.setdefault(key, {})
-                for stats_type, stats in IMAGENET_STATS.items():
-                    ds.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
-
+    _apply_imagenet_stats(dataset_cfg, eval_dataset)
     return train_dataset, eval_dataset
+
+
+def make_train_eval_datasets(
+    cfg: "TrainPipelineConfig",
+) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
+    """Build the training dataset of `cfg.dataset`, and the eval dataset when `eval_split > 0.0`."""
+    return _make_single_dataset(
+        cfg.dataset,
+        cfg.trainable_config,
+        rename_map=cfg.rename_map,
+        seed=cfg.seed,
+        num_workers=cfg.num_workers,
+    )
